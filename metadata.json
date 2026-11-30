@@ -1,0 +1,8 @@
+{
+  "name": "AutoCut Studio",
+  "description": "AI-assisted non-linear video editor and deterministic Remotion project generator with full Arabic and RTL support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
