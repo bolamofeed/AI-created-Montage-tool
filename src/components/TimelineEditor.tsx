@@ -9,6 +9,8 @@ import {
   Plus,
   RefreshCw,
   Scissors,
+  Send,
+  Sparkles,
   Trash2,
   Upload,
   Wand2,
@@ -44,15 +46,33 @@ import {
   remapOutputTimeToOriginalSeconds,
 } from '../utils/time';
 
+import type {
+  ModelPoolConfig,
+  PoolEventLogItem,
+  QuotaRecord,
+} from '../types/modelPool';
+import {
+  checkGeminiFileActive,
+  runChatRefineWithFailover,
+} from '../utils/analysisPipeline';
+
 interface TimelineEditorProps {
   settings: ProjectSettings;
   edl: EditDecisionList;
   videoDuration: number;
   videoUrl: string | null;
   videoFileName: string | null;
+  geminiFileName?: string;
+  onEnsureGeminiFileActive?: () => Promise<boolean>;
+  mockGemini?: boolean;
   mapping: TimelineMapping;
   onUpdateEdl: (nextEdl: EditDecisionList) => void;
   onVideoSelected: (file: File, objectUrl: string, duration: number) => void;
+  pool: ModelPoolConfig;
+  patchPromptTemplate: string;
+  getQuotaMap: () => Record<string, QuotaRecord>;
+  setQuotaMap: (next: Record<string, QuotaRecord>) => void;
+  appendEvent: (item: Omit<PoolEventLogItem, 'id' | 'timestamp'>) => void;
 }
 
 type SelectedItemRef = {
@@ -66,9 +86,17 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   videoDuration,
   videoUrl,
   videoFileName,
+  geminiFileName,
+  onEnsureGeminiFileActive,
+  mockGemini,
   mapping,
   onUpdateEdl,
   onVideoSelected,
+  pool,
+  patchPromptTemplate,
+  getQuotaMap,
+  setQuotaMap,
+  appendEvent,
 }) => {
   const playerRef = useRef<PlayerRef | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -77,6 +105,9 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   const [selected, setSelected] = useState<SelectedItemRef>(null);
   const [inspectorTab, setInspectorTab] = useState<'item' | 'patch'>('item');
   const [zoomPxPerSec, setZoomPxPerSec] = useState(22);
+  const [chatInstruction, setChatInstruction] = useState('');
+  const [chatBusy, setChatBusy] = useState(false);
+  const [sectionBusy, setSectionBusy] = useState(false);
 
   const [patchText, setPatchText] = useState<string>(() =>
     JSON.stringify(
@@ -311,6 +342,92 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         ok: false,
         message: err instanceof Error ? err.message : 'Invalid JSON patch payload.',
       });
+    }
+  };
+
+  const handleChatRefineSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!chatInstruction.trim() || chatBusy) return;
+    setChatBusy(true);
+    setPatchFeedback(null);
+    try {
+      const { patches, modelUsed } = await runChatRefineWithFailover({
+        instruction: chatInstruction.trim(),
+        edl,
+        centerTimeSec: currentOriginalSeconds,
+        promptTemplate: patchPromptTemplate,
+        pool,
+        mockGemini,
+        getQuotaMap,
+        setQuotaMap,
+        appendEvent,
+      });
+      const res = applyValidatedPatches(edl, patches, videoDuration);
+      if (res.appliedCount > 0) {
+        onUpdateEdl(res.nextEdl);
+      }
+      setPatchText(JSON.stringify(patches, null, 2));
+      setPatchFeedback({
+        ok: res.errors.length === 0,
+        message:
+          res.errors.length > 0
+            ? `${modelUsed}: applied ${res.appliedCount}, rejected ${res.errors.length}: ${res.errors[0]}`
+            : `${modelUsed} applied ${res.appliedCount} validated patch(es) around ${currentOriginalSeconds.toFixed(1)}s.`,
+      });
+      setChatInstruction('');
+    } catch (err) {
+      setPatchFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : 'AI chat refine failed.',
+      });
+    } finally {
+      setChatBusy(false);
+    }
+  };
+
+  const handleSectionReanalyze = async () => {
+    if (sectionBusy) return;
+    setSectionBusy(true);
+    setPatchFeedback(null);
+    try {
+      let fileNotice = '';
+      if (geminiFileName && !mockGemini) {
+        const stillActive = await checkGeminiFileActive(geminiFileName);
+        if (!stillActive) {
+          const reuploaded = onEnsureGeminiFileActive ? await onEnsureGeminiFileActive() : false;
+          fileNotice = reuploaded
+            ? 'Expired Gemini file re-uploaded. '
+            : 'Gemini file expired (~48h) — re-analyzing from local EDL slice via chatRefine chain. ';
+        }
+      }
+      const { patches, modelUsed } = await runChatRefineWithFailover({
+        instruction: `Re-analyze and refine cuts, VFX, SFX, and callouts inside the 30s window centered at ${currentOriginalSeconds.toFixed(1)}s. Return patch operations (add/update/remove by id).`,
+        edl,
+        centerTimeSec: currentOriginalSeconds,
+        windowRadiusSec: 15,
+        promptTemplate: patchPromptTemplate,
+        pool,
+        mockGemini,
+        getQuotaMap,
+        setQuotaMap,
+        appendEvent,
+      });
+      const res = applyValidatedPatches(edl, patches, videoDuration);
+      if (res.appliedCount > 0) {
+        onUpdateEdl(res.nextEdl);
+      }
+      setPatchText(JSON.stringify(patches, null, 2));
+      setPatchFeedback({
+        ok: res.errors.length === 0,
+        message: `${fileNotice}${modelUsed} section re-analysis applied ${res.appliedCount} patch(es).`,
+      });
+    } catch (err) {
+      setPatchFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Section re-analysis failed.',
+      });
+    } finally {
+      setSectionBusy(false);
     }
   };
 
@@ -600,6 +717,48 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                     ))}
                   </div>
                 </div>
+
+                {/* AI Chat Refine (chatRefine Model Pool Chain) */}
+                <form onSubmit={handleChatRefineSubmit} className="pt-3 border-t border-white/10 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-slate-200 flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-teal-400" />
+                      AI Edit Chat (Slice Around Playhead)
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-400">
+                      {pool.chains.chatRefine?.[0]?.model ?? 'no model'}
+                    </span>
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      dir="auto"
+                      value={chatInstruction}
+                      onChange={(e) => setChatInstruction(e.target.value)}
+                      placeholder="e.g. Add a pop SFX and callout at 12s..."
+                      className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#0B0D11] border border-white/10 text-xs text-slate-100 focus:outline-none focus:border-teal-400"
+                    />
+                    <button
+                      type="submit"
+                      disabled={chatBusy || !chatInstruction.trim()}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-teal-500 text-slate-950 hover:bg-teal-400 disabled:opacity-40 cursor-pointer"
+                    >
+                      <Send className="w-3 h-3" />
+                      {chatBusy ? '...' : 'Ask'}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={sectionBusy || chatBusy}
+                    onClick={handleSectionReanalyze}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#0B0D11] border border-white/10 text-amber-300 hover:border-amber-400/50 disabled:opacity-40 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${sectionBusy ? 'animate-spin' : ''}`} />
+                    {sectionBusy
+                      ? 'Re-analyzing section...'
+                      : `Section Re-Analyze ±15s at ${currentOriginalSeconds.toFixed(1)}s`}
+                  </button>
+                </form>
 
                 <div className="pt-3 border-t border-white/10 space-y-2">
                   <div className="text-xs font-medium text-slate-300">

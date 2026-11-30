@@ -5,7 +5,7 @@ export type EditingStyle = 'fast_paced' | 'cinematic' | 'minimal' | 'hype';
 export type SubtitleStyle = 'karaoke' | 'classic_bottom' | 'bold_center';
 export type SubtitleLanguageOption = 'auto' | 'ar-EG' | 'ar-MSA' | 'en' | 'other';
 export type ArabicFontOption = 'Cairo' | 'Tajawal' | 'NotoNaskhArabic' | 'system';
-export type AnalysisModel = 'gemini-2.5-flash' | 'gemini-2.5-flash-lite' | 'gemini-2.5-pro';
+export type AnalysisModel = string;
 
 export interface EnabledModules {
   autoCuts: boolean;
@@ -37,6 +37,8 @@ export interface ProjectSettings {
 export interface EDLItemBase {
   id: string;
   enabled: boolean;
+  sourceChunkIndex?: number;
+  producedByModel?: string;
 }
 
 export interface TranscriptWord {
