@@ -48,6 +48,7 @@ export const MainVideo: React.FC<MainVideoProps> = ({
           keptSegments={mapping.keptSegments}
           scenes={edl.scenes}
           isRtl={settings.isRtl}
+          crossfadeFrames={settings.silenceSettings?.crossfadeFrames ?? 3}
         />
       </VFX>
 

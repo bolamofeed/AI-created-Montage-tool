@@ -50,3 +50,43 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #363F52;
 }
+
+/* Dual-handle overlapping range sliders (Silence Engine dB range) */
+.dual-range-thumb {
+  pointer-events: none;
+}
+
+.dual-range-thumb::-webkit-slider-runnable-track {
+  background: transparent;
+  border: none;
+}
+
+.dual-range-thumb::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  pointer-events: auto;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #F59E0B;
+  border: 2px solid #0B0D11;
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.5);
+  cursor: ew-resize;
+}
+
+.dual-range-thumb::-moz-range-track {
+  background: transparent;
+  border: none;
+}
+
+.dual-range-thumb::-moz-range-thumb {
+  pointer-events: auto;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #F59E0B;
+  border: 2px solid #0B0D11;
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.5);
+  cursor: ew-resize;
+}
+

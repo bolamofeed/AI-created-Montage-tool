@@ -1,6 +1,11 @@
 import JSZip from 'jszip';
 import type { EditDecisionList, ProjectSettings } from '../types/edl';
 import { SFX_ASSET_MAP } from '../remotion/SFX';
+import {
+  DEFAULT_SILENCE_SETTINGS,
+  FFMPEG_LEVELS_COMMAND,
+  FFMPEG_SILENCEDETECT_COMMAND,
+} from './silenceEngine';
 import { computeTimelineMapping, getDimensionsForAspectRatio } from './time';
 
 export interface GeneratedRemotionProject {
@@ -85,6 +90,8 @@ Config.setVideoImageFormat('jpeg');
 Config.setOverwriteOutput(true);
 `;
 
+  const silenceSettings = settings.silenceSettings ?? DEFAULT_SILENCE_SETTINGS;
+
   const editPlanJson = JSON.stringify(
     {
       videoFileName: settings.videoFileName || 'source-video.mp4',
@@ -99,6 +106,7 @@ Config.setOverwriteOutput(true);
         arabicFont: settings.arabicFont,
         subtitleStyle: settings.subtitleStyle,
         modules: settings.modules,
+        silenceSettings,
       },
       edl,
     },
@@ -342,15 +350,20 @@ export async function waitForSubtitleFonts(arabicFont: ArabicFontOption, isRtl: 
 `;
 
   const cutSequenceTsx = `import React from 'react';
-import { OffthreadVideo, Sequence, staticFile, useVideoConfig } from 'remotion';
+import { OffthreadVideo, Sequence, interpolate, staticFile, useVideoConfig } from 'remotion';
 import type { KeptSegment } from '../utils/time';
 
 interface CutSequenceProps {
   videoFileName: string;
   keptSegments: KeptSegment[];
+  crossfadeFrames?: number;
 }
 
-export const CutSequence: React.FC<CutSequenceProps> = ({ videoFileName, keptSegments }) => {
+export const CutSequence: React.FC<CutSequenceProps> = ({
+  videoFileName,
+  keptSegments,
+  crossfadeFrames = 3,
+}) => {
   const { fps } = useVideoConfig();
   const premountFrames = Math.max(5, Math.round(fps * 0.5));
   const videoSrc = staticFile(videoFileName);
@@ -360,6 +373,7 @@ export const CutSequence: React.FC<CutSequenceProps> = ({ videoFileName, keptSeg
       {keptSegments.map((seg) => {
         const startFromFrame = Math.max(0, Math.round(seg.originalStart * fps));
         const endAtFrame = Math.max(startFromFrame + 1, Math.round(seg.originalEnd * fps));
+        const fade = Math.max(0, Math.min(Math.floor((seg.durationFrames - 1) / 2), Math.round(crossfadeFrames)));
 
         return (
           <Sequence
@@ -372,6 +386,23 @@ export const CutSequence: React.FC<CutSequenceProps> = ({ videoFileName, keptSeg
               src={videoSrc}
               startFrom={startFromFrame}
               endAt={endAtFrame}
+              volume={(f) => {
+                if (fade <= 0) return 1;
+                const fadeIn = interpolate(f, [0, fade], [0, 1], {
+                  extrapolateLeft: 'clamp',
+                  extrapolateRight: 'clamp',
+                });
+                const fadeOut = interpolate(
+                  f,
+                  [Math.max(fade, seg.durationFrames - fade), seg.durationFrames],
+                  [1, 0],
+                  {
+                    extrapolateLeft: 'clamp',
+                    extrapolateRight: 'clamp',
+                  }
+                );
+                return Math.min(fadeIn, fadeOut);
+              }}
               style={{ width: '100%', height: '100%', objectFit: 'cover' }}
             />
           </Sequence>
@@ -962,7 +993,11 @@ export const MainVideo: React.FC = () => {
   return (
     <AbsoluteFill style={{ backgroundColor: '#090B10' }}>
       <VFX vfx={settings.modules.vfx ? edl.vfx : []} keptSegments={keptSegments}>
-        <CutSequence videoFileName={videoFileName} keptSegments={keptSegments} />
+        <CutSequence
+          videoFileName={videoFileName}
+          keptSegments={keptSegments}
+          crossfadeFrames={settings.silenceSettings?.crossfadeFrames ?? 3}
+        />
       </VFX>
       {settings.modules.motionGraphics && (
         <MotionGraphics
@@ -1102,6 +1137,25 @@ For videos longer than 20–30 minutes or high-resolution 4K sources:
   npx remotion render MainVideo part1.mp4 --frames=0-${midFrame}
   npx remotion render MainVideo part2.mp4 --frames=${Math.min(lastFrame, midFrame + 1)}-${lastFrame}
   \`\`\`
+
+## 5. Silence Settings
+
+AutoCut Studio exports your final cuts and Silence Engine parameters in \`src/data/editPlan.json\` (\`settings.silenceSettings\`) without bundling large per-frame audio envelopes. Every cut join uses deterministic \`interpolate\` audio fades (\`crossfadeFrames = ${silenceSettings.crossfadeFrames}\`) in \`CutSequence.tsx\` to prevent audible clicks.
+
+- **dB Range (\`${silenceSettings.dbRange.minDb} dB\` to \`${silenceSettings.dbRange.maxDb} dB\`)**: Audio frames whose RMS level falls inside \`[minDb, maxDb]\` are removal candidates (where \`0 dBFS\` is digital full scale and \`-120 dB\` is near-zero noise floor). Raising \`maxDb\` removes more background/breath noise; lowering it preserves softer room tone.
+- **Hysteresis (\`${silenceSettings.hysteresisDb} dB\`)**: Once a silence run starts below \`maxDb\`, audio must rise above \`maxDb + hysteresisDb\` to end the silence, preventing rapid chatter at the threshold.
+- **Mode & Padding**: Mode \`${silenceSettings.mode}\` (keep pause \`${silenceSettings.keepPauseSec}s\`), min silence \`${silenceSettings.minSilenceSec}s\`, speech padding \`+${silenceSettings.padAfterSpeechSec}s\` after speech / \`-${silenceSettings.padBeforeSpeechSec}s\` before speech, word protection \`${silenceSettings.protectWords ? 'on' : 'off'}\`, punchline pause protection \`${silenceSettings.protectPunchlinePauses ? 'on' : 'off'}\`.
+
+### FFmpeg Commands Used to Extract Audio Levels Offline
+
+1. **Full RMS Levels (\`levels.txt\`, best for large multi-GB videos — zero browser RAM):**
+   \`\`\`bash
+   ${FFMPEG_LEVELS_COMMAND}
+   \`\`\`
+2. **Quick \`silencedetect\` Fallback (\`silence.log\`):**
+   \`\`\`bash
+   ${FFMPEG_SILENCEDETECT_COMMAND}
+   \`\`\`
 `;
 
   return {

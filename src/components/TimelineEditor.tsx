@@ -6,10 +6,13 @@ import {
   Eye,
   EyeOff,
   Film,
+  Lock,
+  Play,
   Plus,
   RefreshCw,
   Scissors,
   Send,
+  Sliders,
   Sparkles,
   Trash2,
   Upload,
@@ -18,12 +21,16 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { MainVideo, type MainVideoProps } from '../remotion/MainVideo';
+import { AudioEnvelopeLane } from './AudioEnvelopeLane';
+import { SilenceEnginePanel } from './SilenceEnginePanel';
 import type {
   CutItem,
   CutReason,
+  CutSource,
   EDLPatchOperation,
   EditableTrackName,
   EditDecisionList,
+  LevelEnvelope,
   MotionGraphicAnimation,
   MotionGraphicItem,
   MotionGraphicKind,
@@ -32,12 +39,21 @@ import type {
   SFXItem,
   SFXSound,
   SceneItem,
+  SilenceSettings,
   SubtitleItem,
   TimelineMapping,
   VFXEffect,
   VFXItem,
 } from '../types/edl';
 import { applyValidatedPatches } from '../utils/patchValidation';
+import {
+  DEFAULT_SILENCE_SETTINGS,
+  computeSilenceCuts,
+  detectRepeatedTakes,
+  mergeAudioAndAiCuts,
+  refineBoundaries,
+  type RepeatCandidate,
+} from '../utils/silenceEngine';
 import { groupWordsIntoSubtitles } from '../utils/subtitleGrouping';
 import {
   formatTimecode,
@@ -61,7 +77,12 @@ interface TimelineEditorProps {
   edl: EditDecisionList;
   videoDuration: number;
   videoUrl: string | null;
+  videoFile: File | null;
   videoFileName: string | null;
+  envelope: LevelEnvelope | null;
+  onSetEnvelope: (next: LevelEnvelope) => void;
+  onResetSyntheticEnvelope: () => void;
+  onUpdateSilenceSettings: (patch: Partial<SilenceSettings>) => void;
   geminiFileName?: string;
   onEnsureGeminiFileActive?: () => Promise<boolean>;
   mockGemini?: boolean;
@@ -85,7 +106,12 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   edl,
   videoDuration,
   videoUrl,
+  videoFile,
   videoFileName,
+  envelope,
+  onSetEnvelope,
+  onResetSyntheticEnvelope,
+  onUpdateSilenceSettings,
   geminiFileName,
   onEnsureGeminiFileActive,
   mockGemini,
@@ -100,14 +126,52 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
 }) => {
   const playerRef = useRef<PlayerRef | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const joinPreviewTimerRef = useRef<number | null>(null);
 
   const [currentOutputFrame, setCurrentOutputFrame] = useState(0);
   const [selected, setSelected] = useState<SelectedItemRef>(null);
-  const [inspectorTab, setInspectorTab] = useState<'item' | 'patch'>('item');
+  const [inspectorTab, setInspectorTab] = useState<'item' | 'silence' | 'patch'>('item');
   const [zoomPxPerSec, setZoomPxPerSec] = useState(22);
   const [chatInstruction, setChatInstruction] = useState('');
   const [chatBusy, setChatBusy] = useState(false);
   const [sectionBusy, setSectionBusy] = useState(false);
+
+  const silenceSettings: SilenceSettings = settings.silenceSettings ?? DEFAULT_SILENCE_SETTINGS;
+  const allWords = useMemo(
+    () => edl.transcript.flatMap((seg) => seg.words),
+    [edl.transcript]
+  );
+
+  const [previewCuts, setPreviewCuts] = useState<CutItem[]>(() =>
+    envelope
+      ? computeSilenceCuts(envelope, silenceSettings, allWords, edl.highlights, settings.fps)
+      : []
+  );
+
+  const [markIn, setMarkIn] = useState<number | null>(null);
+  const [markOut, setMarkOut] = useState<number | null>(null);
+  const [repeatCandidates, setRepeatCandidates] = useState<RepeatCandidate[]>([]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      if (!envelope) {
+        setPreviewCuts([]);
+        return;
+      }
+      setPreviewCuts(
+        computeSilenceCuts(envelope, silenceSettings, allWords, edl.highlights, settings.fps)
+      );
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [allWords, edl.highlights, envelope, settings.fps, silenceSettings]);
+
+  useEffect(() => {
+    return () => {
+      if (joinPreviewTimerRef.current !== null) {
+        window.clearTimeout(joinPreviewTimerRef.current);
+      }
+    };
+  }, []);
 
   const [patchText, setPatchText] = useState<string>(() =>
     JSON.stringify(
@@ -276,7 +340,14 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         op: 'add',
         track: 'cuts',
         id: newId,
-        item: { start: t, end: Math.min(videoDuration, t + 1.0), reason: 'silence', note: 'Manual cut' },
+        item: {
+          start: t,
+          end: Math.min(videoDuration, t + 1.0),
+          reason: 'silence',
+          source: 'manual',
+          locked: true,
+          note: 'Manual cut',
+        },
       };
     } else if (track === 'vfx') {
       op = {
@@ -431,6 +502,130 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     }
   };
 
+  const handleApplySilenceToTimeline = () => {
+    if (!envelope) return;
+    const baseExisting =
+      envelope.source !== 'ffmpeg-silencedetect'
+        ? refineBoundaries(edl.cuts, envelope, settings.fps, 0.08)
+        : edl.cuts;
+    const mergedCuts = mergeAudioAndAiCuts(
+      previewCuts,
+      baseExisting,
+      videoDuration,
+      silenceSettings.protectWords,
+      allWords
+    );
+    onUpdateEdl({ ...edl, cuts: mergedCuts });
+    setPatchFeedback({
+      ok: true,
+      message: `Applied ${previewCuts.length} silence cut(s) while preserving AI & locked cuts.`,
+    });
+  };
+
+  const handleForceRange = (kind: 'keep' | 'remove') => {
+    const hasRange = markIn !== null && markOut !== null && markOut > markIn + 0.1;
+    const start = Number(
+      (hasRange ? markIn! : Math.max(0, currentOriginalSeconds - 0.5)).toFixed(2)
+    );
+    const end = Number(
+      (hasRange ? markOut! : Math.min(videoDuration, start + 1.0)).toFixed(2)
+    );
+    if (end <= start + 0.05) return;
+
+    const newId = `manual-${kind}-${Date.now()}`;
+    const nextCut: CutItem = {
+      id: newId,
+      enabled: kind === 'remove',
+      start,
+      end,
+      reason: kind === 'remove' ? 'dead_air' : 'silence',
+      source: 'manual',
+      locked: true,
+      note: kind === 'keep' ? 'Force keep' : 'Force remove',
+    };
+
+    // When Force Keep is applied, remove/trim any overlapping non-locked cuts
+    const updatedCuts: CutItem[] = [];
+    for (const c of edl.cuts) {
+      if (kind === 'keep' && !c.locked && c.end > start && c.start < end) {
+        if (c.start < start - 0.3) {
+          updatedCuts.push({ ...c, end: start });
+        }
+        if (c.end > end + 0.3) {
+          updatedCuts.push({
+            ...c,
+            id: `${c.id}-tail`,
+            start: end,
+          });
+        }
+        continue;
+      }
+      updatedCuts.push(c);
+    }
+    updatedCuts.push(nextCut);
+    updatedCuts.sort((a, b) => a.start - b.start || a.end - b.end);
+
+    onUpdateEdl({ ...edl, cuts: updatedCuts });
+    setSelected({ track: 'cuts', id: newId });
+    setInspectorTab('item');
+    setPatchFeedback({
+      ok: true,
+      message: `Added locked ${kind === 'keep' ? 'Force Keep' : 'Force Remove'} [${start.toFixed(1)}s–${end.toFixed(1)}s].`,
+    });
+  };
+
+  const handlePreviewCutJoin = (cut: CutItem) => {
+    const player = playerRef.current;
+    if (!player) return;
+    if (joinPreviewTimerRef.current !== null) {
+      window.clearTimeout(joinPreviewTimerRef.current);
+      joinPreviewTimerRef.current = null;
+    }
+    const seekOrig = Math.max(0, cut.start - 1.0);
+    const outFrame = remapOriginalTimeToOutputFrame(
+      seekOrig,
+      mapping.keptSegments,
+      settings.fps,
+      true
+    );
+    if (outFrame === null) return;
+    player.seekTo(outFrame);
+    setCurrentOutputFrame(outFrame);
+    player.play();
+    joinPreviewTimerRef.current = window.setTimeout(() => {
+      player.pause();
+      joinPreviewTimerRef.current = null;
+    }, 2100);
+  };
+
+  const handleScanRepeats = () => {
+    const found = detectRepeatedTakes(edl.transcript, 15);
+    setRepeatCandidates(found);
+  };
+
+  const handleAcceptRepeatCandidate = (cand: RepeatCandidate) => {
+    const newId = `repeat-cut-${Date.now()}`;
+    const newCut: CutItem = {
+      id: newId,
+      enabled: true,
+      start: cand.start,
+      end: cand.end,
+      reason: 'repeated_take',
+      source: 'ai',
+      needsReview: false,
+      note: `Repeated take (${cand.firstThreeWords})`,
+    };
+    onUpdateEdl({
+      ...edl,
+      cuts: [...edl.cuts, newCut].sort((a, b) => a.start - b.start),
+    });
+    setRepeatCandidates((prev) => prev.filter((c) => c.id !== cand.id));
+  };
+
+  const handleDismissRepeatCandidate = (id: string) => {
+    setRepeatCandidates((prev) => prev.filter((c) => c.id !== id));
+  };
+
   const selectedEntity = useMemo(() => {
     if (!selected) return null;
     const list = edl[selected.track] as Array<{ id: string; enabled: boolean }>;
@@ -578,24 +773,36 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
               <button
                 type="button"
                 onClick={() => setInspectorTab('item')}
-                className={`px-3 py-1 rounded text-xs font-medium whitespace-nowrap cursor-pointer ${
+                className={`px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap cursor-pointer ${
                   inspectorTab === 'item'
                     ? 'bg-[#1A1E28] text-amber-400'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                Item Inspector
+                Inspector
+              </button>
+              <button
+                type="button"
+                onClick={() => setInspectorTab('silence')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap cursor-pointer ${
+                  inspectorTab === 'silence'
+                    ? 'bg-[#1A1E28] text-teal-300'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Sliders className="w-3 h-3" />
+                Silence Engine
               </button>
               <button
                 type="button"
                 onClick={() => setInspectorTab('patch')}
-                className={`px-3 py-1 rounded text-xs font-medium whitespace-nowrap cursor-pointer ${
+                className={`px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap cursor-pointer ${
                   inspectorTab === 'patch'
                     ? 'bg-[#1A1E28] text-amber-400'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                Add &amp; Patch JSON
+                Add &amp; Patch
               </button>
             </div>
 
@@ -607,7 +814,25 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
           </div>
 
           <div className="flex-1 overflow-y-auto p-4 space-y-4">
-            {inspectorTab === 'item' ? (
+            {inspectorTab === 'silence' ? (
+              <SilenceEnginePanel
+                envelope={envelope}
+                silenceSettings={silenceSettings}
+                videoDuration={videoDuration}
+                videoFile={videoFile}
+                previewCuts={previewCuts}
+                repeatCandidates={repeatCandidates}
+                hasTranscript={edl.transcript.length > 0}
+                onUpdateSilenceSettings={onUpdateSilenceSettings}
+                onSetEnvelope={onSetEnvelope}
+                onResetSyntheticEnvelope={onResetSyntheticEnvelope}
+                onApplyToTimeline={handleApplySilenceToTimeline}
+                onScanRepeats={handleScanRepeats}
+                onAcceptRepeatCandidate={handleAcceptRepeatCandidate}
+                onDismissRepeatCandidate={handleDismissRepeatCandidate}
+                onSeekOriginalTime={seekToOriginalTime}
+              />
+            ) : inspectorTab === 'item' ? (
               selected && selectedEntity ? (
                 <div className="space-y-4">
                   <div className="flex items-center justify-between gap-2 pb-3 border-b border-white/10">
@@ -635,6 +860,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                     <CutInspectorForm
                       item={selectedEntity as CutItem}
                       onChange={handleUpdateSelected}
+                      onPreviewCutJoin={() => handlePreviewCutJoin(selectedEntity as CutItem)}
                     />
                   )}
                   {selected.track === 'subtitles' && (
@@ -819,7 +1045,41 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 flex-wrap">
+            {/* Range Tools: Mark In / Out + Force Keep / Force Remove */}
+            <div className="flex items-center gap-1 bg-[#0B0D11] px-2 py-1 rounded-md border border-white/10 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setMarkIn(Number(currentOriginalSeconds.toFixed(2)))}
+                className="px-1.5 py-0.5 rounded bg-[#13161D] text-slate-300 hover:text-amber-300 font-mono tabular-nums cursor-pointer"
+                title="Set Mark In at playhead"
+              >
+                In{markIn !== null ? ` ${markIn.toFixed(1)}s` : ''}
+              </button>
+              <button
+                type="button"
+                onClick={() => setMarkOut(Number(currentOriginalSeconds.toFixed(2)))}
+                className="px-1.5 py-0.5 rounded bg-[#13161D] text-slate-300 hover:text-amber-300 font-mono tabular-nums cursor-pointer"
+                title="Set Mark Out at playhead"
+              >
+                Out{markOut !== null ? ` ${markOut.toFixed(1)}s` : ''}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleForceRange('keep')}
+                className="px-2 py-0.5 rounded bg-teal-500/15 border border-teal-500/35 text-teal-300 hover:bg-teal-500/25 whitespace-nowrap cursor-pointer"
+              >
+                Force Keep
+              </button>
+              <button
+                type="button"
+                onClick={() => handleForceRange('remove')}
+                className="px-2 py-0.5 rounded bg-red-500/15 border border-red-500/35 text-red-300 hover:bg-red-500/25 whitespace-nowrap cursor-pointer"
+              >
+                Force Remove
+              </button>
+            </div>
+
             <button
               type="button"
               onClick={handleRegenerateSubtitles}
@@ -827,7 +1087,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
               className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium bg-[#0B0D11] border border-white/10 text-sky-300 hover:border-sky-400/50 disabled:opacity-40 whitespace-nowrap cursor-pointer"
             >
               <RefreshCw className="w-3 h-3" />
-              Regenerate Subtitles (Local Rules)
+              Regenerate Subtitles
             </button>
 
             <div className="flex items-center gap-1.5 bg-[#0B0D11] px-2 py-1 rounded-md border border-white/10">
@@ -881,6 +1141,15 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                   seekToOriginalTime(origTime);
                 }}
               >
+                {markIn !== null && markOut !== null && markOut > markIn && (
+                  <div
+                    style={{
+                      left: markIn * zoomPxPerSec,
+                      width: (markOut - markIn) * zoomPxPerSec,
+                    }}
+                    className="absolute top-0 bottom-0 bg-teal-500/20 border-x border-teal-400/70 pointer-events-none"
+                  />
+                )}
                 {rulerTicks.map((s) => (
                   <div
                     key={s}
@@ -898,6 +1167,18 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
               </div>
             </div>
 
+            {/* Waveform / Audio Levels Lane */}
+            <AudioEnvelopeLane
+              envelope={envelope}
+              silenceSettings={silenceSettings}
+              previewCuts={previewCuts}
+              videoDuration={videoDuration}
+              widthPx={timelineWidthPx}
+              playheadPx={currentOriginalSeconds * zoomPxPerSec}
+              zoomPxPerSec={zoomPxPerSec}
+              onSeekOriginalTime={seekToOriginalTime}
+            />
+
             {/* Track Rows */}
             <TrackRow
               label="Cuts (Remove)"
@@ -905,22 +1186,30 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
               widthPx={timelineWidthPx}
               playheadPx={currentOriginalSeconds * zoomPxPerSec}
             >
-              {edl.cuts.map((cut) => (
-                <TimelineClip
-                  key={cut.id}
-                  left={cut.start * zoomPxPerSec}
-                  width={Math.max(10, (cut.end - cut.start) * zoomPxPerSec)}
-                  label={`${cut.reason}`}
-                  enabled={cut.enabled}
-                  selected={selected?.track === 'cuts' && selected.id === cut.id}
-                  colorClasses="bg-red-500/25 border-red-500/60 text-red-200"
-                  onSelect={() => {
-                    setSelected({ track: 'cuts', id: cut.id });
-                    setInspectorTab('item');
-                  }}
-                  onToggle={() => handleToggleItem('cuts', cut.id)}
-                />
-              ))}
+              {edl.cuts.map((cut) => {
+                const isForceKeep = Boolean(cut.locked && !cut.enabled);
+                return (
+                  <TimelineClip
+                    key={cut.id}
+                    left={cut.start * zoomPxPerSec}
+                    width={Math.max(10, (cut.end - cut.start) * zoomPxPerSec)}
+                    label={isForceKeep ? 'Keep (locked)' : `${cut.reason}`}
+                    enabled={isForceKeep ? true : cut.enabled}
+                    locked={cut.locked}
+                    selected={selected?.track === 'cuts' && selected.id === cut.id}
+                    colorClasses={
+                      isForceKeep
+                        ? 'bg-teal-500/15 border-dashed border-teal-400/70 text-teal-200'
+                        : 'bg-red-500/25 border-red-500/60 text-red-200'
+                    }
+                    onSelect={() => {
+                      setSelected({ track: 'cuts', id: cut.id });
+                      setInspectorTab('item');
+                    }}
+                    onToggle={() => handleToggleItem('cuts', cut.id)}
+                  />
+                );
+              })}
             </TrackRow>
 
             <TrackRow
@@ -1080,11 +1369,12 @@ const TimelineClip: React.FC<{
   width: number;
   label: string;
   enabled: boolean;
+  locked?: boolean;
   selected: boolean;
   colorClasses: string;
   onSelect: () => void;
   onToggle: () => void;
-}> = ({ left, width, label, enabled, selected, colorClasses, onSelect, onToggle }) => (
+}> = ({ left, width, label, enabled, locked, selected, colorClasses, onSelect, onToggle }) => (
   <div
     style={{ left, width }}
     onClick={onSelect}
@@ -1092,8 +1382,9 @@ const TimelineClip: React.FC<{
       enabled ? 'opacity-100' : 'opacity-35 line-through'
     } ${selected ? 'ring-2 ring-amber-400 z-10' : ''}`}
   >
-    <span dir="auto" className="truncate font-medium">
-      {label}
+    <span dir="auto" className="truncate font-medium inline-flex items-center gap-1">
+      {locked && <Lock className="w-2.5 h-2.5 shrink-0 text-amber-300" />}
+      <span className="truncate">{label}</span>
     </span>
     <button
       type="button"
@@ -1114,60 +1405,116 @@ const TimelineClip: React.FC<{
 const CutInspectorForm: React.FC<{
   item: CutItem;
   onChange: (patch: Record<string, unknown>) => void;
-}> = ({ item, onChange }) => (
-  <div className="space-y-3">
-    <div className="grid grid-cols-2 gap-3">
+  onPreviewCutJoin: () => void;
+}> = ({ item, onChange, onPreviewCutJoin }) => {
+  const resolvedSource: CutSource =
+    item.source ?? (item.reason === 'silence' || item.reason === 'dead_air' ? 'audio' : 'ai');
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between gap-2 p-2 rounded bg-[#0B0D11] border border-white/10 text-[11px] font-mono tabular-nums">
+        <span className="text-slate-300">
+          Source:{' '}
+          <strong className="text-amber-300 uppercase">{resolvedSource}</strong>
+        </span>
+        {typeof item.avgDb === 'number' && typeof item.maxDb === 'number' ? (
+          <span className="text-teal-300">
+            avg {item.avgDb.toFixed(1)} dB · peak {item.maxDb.toFixed(1)} dB
+          </span>
+        ) : (
+          <span className="text-slate-500">no dB stats</span>
+        )}
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <label className="block">
+          <span className="block text-xs text-slate-400 mb-1">Start (s)</span>
+          <input
+            type="number"
+            step="0.05"
+            dir="ltr"
+            value={item.start}
+            onChange={(e) => onChange({ start: Number(e.target.value) })}
+            className="w-full px-2.5 py-1.5 rounded bg-[#0B0D11] border border-white/10 text-xs font-mono text-slate-100"
+          />
+        </label>
+        <label className="block">
+          <span className="block text-xs text-slate-400 mb-1">End (s)</span>
+          <input
+            type="number"
+            step="0.05"
+            dir="ltr"
+            value={item.end}
+            onChange={(e) => onChange({ end: Number(e.target.value) })}
+            className="w-full px-2.5 py-1.5 rounded bg-[#0B0D11] border border-white/10 text-xs font-mono text-slate-100"
+          />
+        </label>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <label className="block">
+          <span className="block text-xs text-slate-400 mb-1">Reason</span>
+          <select
+            value={item.reason}
+            onChange={(e) => onChange({ reason: e.target.value as CutReason })}
+            className="w-full px-2.5 py-1.5 rounded bg-[#0B0D11] border border-white/10 text-xs text-slate-100"
+          >
+            <option value="silence">silence</option>
+            <option value="filler">filler</option>
+            <option value="false_start">false_start</option>
+            <option value="repeated_take">repeated_take</option>
+            <option value="mistake">mistake</option>
+            <option value="dead_air">dead_air</option>
+            <option value="off_topic">off_topic</option>
+          </select>
+        </label>
+        <label className="block">
+          <span className="block text-xs text-slate-400 mb-1">Source Tag</span>
+          <select
+            value={resolvedSource}
+            onChange={(e) => onChange({ source: e.target.value as CutSource })}
+            className="w-full px-2.5 py-1.5 rounded bg-[#0B0D11] border border-white/10 text-xs text-slate-100"
+          >
+            <option value="audio">audio</option>
+            <option value="ai">ai</option>
+            <option value="manual">manual</option>
+          </select>
+        </label>
+      </div>
+
       <label className="block">
-        <span className="block text-xs text-slate-400 mb-1">Start (s)</span>
+        <span className="block text-xs text-slate-400 mb-1">Note</span>
         <input
-          type="number"
-          step="0.1"
-          dir="ltr"
-          value={item.start}
-          onChange={(e) => onChange({ start: Number(e.target.value) })}
-          className="w-full px-2.5 py-1.5 rounded bg-[#0B0D11] border border-white/10 text-xs font-mono text-slate-100"
+          type="text"
+          dir="auto"
+          value={item.note ?? ''}
+          onChange={(e) => onChange({ note: e.target.value })}
+          className="w-full px-2.5 py-1.5 rounded bg-[#0B0D11] border border-white/10 text-xs text-slate-100"
         />
       </label>
-      <label className="block">
-        <span className="block text-xs text-slate-400 mb-1">End (s)</span>
+
+      <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer pt-1">
         <input
-          type="number"
-          step="0.1"
-          dir="ltr"
-          value={item.end}
-          onChange={(e) => onChange({ end: Number(e.target.value) })}
-          className="w-full px-2.5 py-1.5 rounded bg-[#0B0D11] border border-white/10 text-xs font-mono text-slate-100"
+          type="checkbox"
+          checked={Boolean(item.locked)}
+          onChange={(e) => onChange({ locked: e.target.checked })}
+          className="accent-amber-500 w-3.5 h-3.5"
         />
+        <Lock className="w-3.5 h-3.5 text-amber-400" />
+        <span>Lock cut (preserve on Silence Engine re-apply)</span>
       </label>
-    </div>
-    <label className="block">
-      <span className="block text-xs text-slate-400 mb-1">Reason</span>
-      <select
-        value={item.reason}
-        onChange={(e) => onChange({ reason: e.target.value as CutReason })}
-        className="w-full px-2.5 py-1.5 rounded bg-[#0B0D11] border border-white/10 text-xs text-slate-100"
+
+      <button
+        type="button"
+        onClick={onPreviewCutJoin}
+        className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#0B0D11] border border-teal-500/40 text-teal-300 hover:bg-teal-500/15 cursor-pointer"
       >
-        <option value="silence">silence</option>
-        <option value="filler">filler</option>
-        <option value="false_start">false_start</option>
-        <option value="repeated_take">repeated_take</option>
-        <option value="mistake">mistake</option>
-        <option value="dead_air">dead_air</option>
-        <option value="off_topic">off_topic</option>
-      </select>
-    </label>
-    <label className="block">
-      <span className="block text-xs text-slate-400 mb-1">Note</span>
-      <input
-        type="text"
-        dir="auto"
-        value={item.note ?? ''}
-        onChange={(e) => onChange({ note: e.target.value })}
-        className="w-full px-2.5 py-1.5 rounded bg-[#0B0D11] border border-white/10 text-xs text-slate-100"
-      />
-    </label>
-  </div>
-);
+        <Play className="w-3.5 h-3.5" />
+        Preview Cut Join (1s before → 1s after)
+      </button>
+    </div>
+  );
+};
 
 const SubtitleInspectorForm: React.FC<{
   item: SubtitleItem;

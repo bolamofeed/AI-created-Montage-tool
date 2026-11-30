@@ -27,7 +27,7 @@ CONTEXT
 TASKS
 1. TRANSCRIPT: Transcribe all speech with accurate word-level timestamps ("words": [{ "word", "start", "end" }]) and speaker labels where possible. Do NOT output caption chunks — the client groups word timestamps into captions locally.
 2. SCENES: Split into scenes by topic or visual change. Give each a one-line description and an energy score from 1 to 10.
-3. CUTS: List segments to REMOVE, with a reason: silence (> 0.6s), filler, false_start, repeated_take, mistake, dead_air, off_topic. Keep natural pauses of up to 0.4s for pacing. Never remove a pause that sets up a punchline.
+3. CUTS: {{CUT_REASONS_LINE}} Keep natural pauses of up to 0.4s for pacing. Never remove a pause that sets up a punchline.
 4. HIGHLIGHTS: Mark key moments (joke, reveal, key_point, punchline, emotional_peak, call_to_action) with an importance score from 1 to 10.
 5. VFX: Place effects only on highlights or scene transitions. Allowed effects ONLY: zoom_in, punch_in, zoom_out, shake, glitch, flash, blur_transition, color_grade, vignette, rgb_split.
    - Density limits: fast_paced = 1 effect per 6-10s, cinematic = 1 per 20s, minimal = 1 per 45s, hype = 1 per 3-5s.
@@ -55,7 +55,7 @@ TRANSCRIPT LINES (absolute timestamps in seconds)
 
 TASKS
 - Use the exact absolute timestamps provided in [seconds] brackets.
-- Return semantic cuts only (false_start, repeated_take, mistake, off_topic) — silence cuts are derived locally.
+- Return semantic cuts only (false_start, repeated_take, mistake, off_topic, filler) — silence cuts are derived locally.
 - Return scenes, highlights, vfx, sfx, motionGraphics, and chunkSummary.
 - Return JSON only.`;
 

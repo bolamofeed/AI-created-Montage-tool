@@ -439,6 +439,7 @@ export function validateAndNormalizeChunkEdl(
         start,
         end,
         reason,
+        source: 'ai',
         note: typeof item.note === 'string' ? item.note : undefined,
       });
     });

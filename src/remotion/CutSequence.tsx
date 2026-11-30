@@ -1,5 +1,5 @@
 import React from 'react';
-import { Sequence, Video, useCurrentFrame, useVideoConfig } from 'remotion';
+import { Sequence, Video, interpolate, useCurrentFrame, useVideoConfig } from 'remotion';
 import type { KeptSegment, SceneItem } from '../types/edl';
 import { formatTimecode, remapOutputTimeToOriginalSeconds } from '../utils/time';
 
@@ -8,6 +8,7 @@ interface CutSequenceProps {
   keptSegments: KeptSegment[];
   scenes: SceneItem[];
   isRtl: boolean;
+  crossfadeFrames?: number;
 }
 
 const PlaceholderCanvas: React.FC<{
@@ -102,6 +103,7 @@ export const CutSequence: React.FC<CutSequenceProps> = ({
   videoUrl,
   keptSegments,
   scenes,
+  crossfadeFrames = 3,
 }) => {
   const { fps } = useVideoConfig();
   const premountFrames = Math.max(5, Math.round(fps * 0.5));
@@ -115,6 +117,7 @@ export const CutSequence: React.FC<CutSequenceProps> = ({
       {keptSegments.map((seg) => {
         const startFromFrame = Math.max(0, Math.round(seg.originalStart * fps));
         const endAtFrame = Math.max(startFromFrame + 1, Math.round(seg.originalEnd * fps));
+        const fade = Math.max(0, Math.min(Math.floor((seg.durationFrames - 1) / 2), Math.round(crossfadeFrames)));
 
         return (
           <Sequence
@@ -127,6 +130,23 @@ export const CutSequence: React.FC<CutSequenceProps> = ({
               src={videoUrl}
               startFrom={startFromFrame}
               endAt={endAtFrame}
+              volume={(f) => {
+                if (fade <= 0) return 1;
+                const fadeIn = interpolate(f, [0, fade], [0, 1], {
+                  extrapolateLeft: 'clamp',
+                  extrapolateRight: 'clamp',
+                });
+                const fadeOut = interpolate(
+                  f,
+                  [Math.max(fade, seg.durationFrames - fade), seg.durationFrames],
+                  [1, 0],
+                  {
+                    extrapolateLeft: 'clamp',
+                    extrapolateRight: 'clamp',
+                  }
+                );
+                return Math.min(fadeIn, fadeOut);
+              }}
               style={{
                 width: '100%',
                 height: '100%',

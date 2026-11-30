@@ -9,7 +9,7 @@ import {
   DEFAULT_TRANSCRIPT_ONLY_PROMPT,
   DEFAULT_VIDEO_CHUNK_PROMPT,
 } from './prompts/edlPrompts';
-import type { EditDecisionList, ProjectSettings } from './types/edl';
+import type { EditDecisionList, LevelEnvelope, ProjectSettings, SilenceSettings } from './types/edl';
 import type {
   CompletedChunkRecord,
   DeveloperTestConfig,
@@ -30,12 +30,15 @@ import {
 } from './utils/analysisPipeline';
 import { mergeAndPostProcessEdl } from './utils/edlValidation';
 import {
+  deleteProjectEnvelope,
   loadAllProjects,
   loadModelPoolConfig,
   loadPoolEvents,
+  loadProjectEnvelope,
   loadQuotaMap,
   saveModelPoolConfig,
   savePoolEvents,
+  saveProjectEnvelope,
   saveProjectRecord,
   saveQuotaMap,
 } from './utils/indexedDbStore';
@@ -45,6 +48,12 @@ import {
   refreshQuotaMap,
 } from './utils/quotaTracker';
 import { downloadRemotionProjectZip, generateRemotionProject } from './utils/remotionGenerator';
+import {
+  DEFAULT_SILENCE_SETTINGS,
+  generateSyntheticEnvelopeForProject,
+  mergeAudioAndAiCuts,
+  refineBoundaries,
+} from './utils/silenceEngine';
 import { computeTimelineMapping, isValidRemotionVersion } from './utils/time';
 
 const EMPTY_POOL: ModelPoolConfig = {
@@ -64,6 +73,11 @@ export default function App() {
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [videoFile, setVideoFile] = useState<File | null>(null);
   const [videoFileName, setVideoFileName] = useState<string | null>(null);
+  const [envelope, setEnvelope] = useState<LevelEnvelope | null>(() =>
+    generateSyntheticEnvelopeForProject(initialSample.edl, initialSample.durationSeconds)
+  );
+  const envelopeRef = useRef<LevelEnvelope | null>(envelope);
+  envelopeRef.current = envelope;
 
   const [geminiFileName, setGeminiFileName] = useState<string | undefined>(undefined);
   const [geminiFileUri, setGeminiFileUri] = useState<string | undefined>(undefined);
@@ -322,9 +336,34 @@ export default function App() {
     setSettings((prev) => ({ ...prev, ...patch }));
   };
 
+  const handleUpdateSilenceSettings = (patch: Partial<SilenceSettings>) => {
+    setSettings((prev) => ({
+      ...prev,
+      silenceSettings: {
+        ...(prev.silenceSettings ?? DEFAULT_SILENCE_SETTINGS),
+        ...patch,
+      },
+    }));
+  };
+
+  const handleSetEnvelope = useCallback(
+    (next: LevelEnvelope) => {
+      setEnvelope(next);
+      void saveProjectEnvelope(projectId, next);
+    },
+    [projectId]
+  );
+
+  const handleResetSyntheticEnvelope = useCallback(() => {
+    const synth = generateSyntheticEnvelopeForProject(edl, videoDuration);
+    setEnvelope(synth);
+    void saveProjectEnvelope(projectId, synth);
+  }, [edl, projectId, videoDuration]);
+
   const handleLoadSample = (key: 'en' | 'ar') => {
     const sample = SAMPLE_PROJECTS[key];
-    setProjectId(`sample-${key}-${Date.now()}`);
+    const nextId = `sample-${key}-${Date.now()}`;
+    setProjectId(nextId);
     setCompletedChunks([]);
     setGeminiFileName(undefined);
     setGeminiFileUri(undefined);
@@ -342,6 +381,9 @@ export default function App() {
     }));
     setEdl(sample.edl);
     setVideoDuration(sample.durationSeconds);
+    const synth = generateSyntheticEnvelopeForProject(sample.edl, sample.durationSeconds);
+    setEnvelope(synth);
+    void saveProjectEnvelope(nextId, synth);
   };
 
   const handleVideoSelected = (
@@ -380,6 +422,9 @@ export default function App() {
       setGeminiFileMimeType(undefined);
       setGeminiUploadedAt(undefined);
       setCompletedChunks([]);
+      const synth = generateSyntheticEnvelopeForProject(edl, duration);
+      setEnvelope(synth);
+      void saveProjectEnvelope(projectId, synth);
     } else if (fileHandle) {
       void persistActiveProject({ fileHandle });
     }
@@ -398,6 +443,15 @@ export default function App() {
     setCompletedChunks(savedResumeProject.completedChunks);
     setEdl(savedResumeProject.edl);
     setSavedResumeProject(null);
+
+    const savedEnv = await loadProjectEnvelope(savedResumeProject.id);
+    setEnvelope(
+      savedEnv ??
+        generateSyntheticEnvelopeForProject(
+          savedResumeProject.edl,
+          savedResumeProject.videoDuration
+        )
+    );
 
     // Attempt persisted FileSystemFileHandle restore inside try/catch, else prompt re-selection
     let rebound = false;
@@ -447,8 +501,10 @@ export default function App() {
         geminiFileUri: undefined,
         updatedAt: Date.now(),
       });
+      await deleteProjectEnvelope(savedResumeProject.id);
       setSavedResumeProject(null);
     }
+    await deleteProjectEnvelope(projectId);
     setGeminiFileName(undefined);
     setGeminiFileUri(undefined);
     setGeminiFileMimeType(undefined);
@@ -593,11 +649,32 @@ export default function App() {
             }),
           onChunkCompleted: (_chunk, allChunks) => {
             setCompletedChunks(allChunks);
-            const merged = mergeAndPostProcessEdl(allChunks, {
+            let merged = mergeAndPostProcessEdl(allChunks, {
               videoDuration,
               settings,
               existingTranscript: edl.transcript,
             });
+            const activeEnv = envelopeRef.current;
+            if (activeEnv && activeEnv.source !== 'ffmpeg-silencedetect') {
+              const allWords = merged.transcript.flatMap((seg) => seg.words);
+              const existingAudioAndLocked = edl.cuts.filter(
+                (c) => c.locked || c.source === 'audio'
+              );
+              const refinedAi = refineBoundaries(merged.cuts, activeEnv, settings.fps, 0.08);
+              merged = {
+                ...merged,
+                cuts: mergeAudioAndAiCuts(
+                  existingAudioAndLocked.filter((c) => !c.locked && c.source === 'audio'),
+                  [
+                    ...existingAudioAndLocked.filter((c) => c.locked),
+                    ...refinedAi,
+                  ],
+                  videoDuration,
+                  settings.silenceSettings?.protectWords ?? true,
+                  allWords
+                ),
+              };
+            }
             setEdl(merged);
             void persistActiveProject({
               status: 'active',
@@ -762,7 +839,12 @@ export default function App() {
           edl={edl}
           videoDuration={videoDuration}
           videoUrl={videoUrl}
+          videoFile={videoFile}
           videoFileName={videoFileName}
+          envelope={envelope}
+          onSetEnvelope={handleSetEnvelope}
+          onResetSyntheticEnvelope={handleResetSyntheticEnvelope}
+          onUpdateSilenceSettings={handleUpdateSilenceSettings}
           geminiFileName={geminiFileName}
           onEnsureGeminiFileActive={handleEnsureGeminiFileActive}
           mockGemini={devTest.mockGemini}

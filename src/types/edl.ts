@@ -15,6 +15,38 @@ export interface EnabledModules {
   motionGraphics: boolean;
 }
 
+export type LevelEnvelopeSource =
+  | 'ffmpeg-import'
+  | 'ffmpeg-silencedetect'
+  | 'browser-extract'
+  | 'synthetic';
+
+export interface LevelEnvelope {
+  hopSec: number; // default 0.01
+  startTime: number;
+  levelsDb: Float32Array;
+  source: LevelEnvelopeSource;
+  duration?: number;
+  detectedSilences?: Array<{ start: number; end: number }>;
+}
+
+export type SilenceMode = 'remove_all' | 'shorten_pauses';
+
+export interface SilenceSettings {
+  enabled: boolean;
+  dbRange: { minDb: number; maxDb: number };
+  hysteresisDb: number;
+  minSilenceSec: number;
+  padBeforeSpeechSec: number;
+  padAfterSpeechSec: number;
+  mode: SilenceMode;
+  keepPauseSec: number;
+  protectWords: boolean;
+  protectPunchlinePauses: boolean;
+  snapToQuietPoint: boolean;
+  crossfadeFrames: number;
+}
+
 export interface ProjectSettings {
   projectName: string;
   videoFileName: string;
@@ -32,6 +64,7 @@ export interface ProjectSettings {
   model: AnalysisModel;
   modules: EnabledModules;
   customInstructions: string;
+  silenceSettings?: SilenceSettings;
 }
 
 export interface EDLItemBase {
@@ -74,10 +107,17 @@ export type CutReason =
   | 'dead_air'
   | 'off_topic';
 
+export type CutSource = 'audio' | 'ai' | 'manual';
+
 export interface CutItem extends EDLItemBase {
   start: number;
   end: number;
   reason: CutReason;
+  source?: CutSource;
+  avgDb?: number;
+  maxDb?: number;
+  locked?: boolean;
+  needsReview?: boolean;
   note?: string;
 }
 

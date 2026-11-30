@@ -107,6 +107,11 @@ export function buildChunkPrompt(
     settings.language.startsWith('ar') ||
     settings.subtitleLanguageOption === 'auto';
 
+  const silenceEngineOn = settings.silenceSettings?.enabled !== false;
+  const cutReasonsLine = silenceEngineOn
+    ? 'List ONLY semantic speech segments to REMOVE, with reason strictly one of: false_start, repeated_take, mistake, off_topic, filler. Do NOT return silence or dead_air cuts — the local Silence Engine detects silences directly from audio levels.'
+    : 'List segments to REMOVE, with a reason: silence (> 0.6s), filler, false_start, repeated_take, mistake, dead_air, off_topic.';
+
   return template
     .replace(/\{\{VIDEO_TYPE\}\}/g, settings.videoType)
     .replace(/\{\{STYLE\}\}/g, settings.editingStyle)
@@ -119,6 +124,7 @@ export function buildChunkPrompt(
     .replace(/\{\{CHUNK_END\}\}/g, chunkEnd.toFixed(1))
     .replace(/\{\{PREV_SUMMARY\}\}/g, prevSummary || 'None (first chunk)')
     .replace(/\{\{USER_INSTRUCTIONS\}\}/g, settings.customInstructions || 'None')
+    .replace(/\{\{CUT_REASONS_LINE\}\}/g, cutReasonsLine)
     .replace(/\{\{ARABIC_GUIDANCE\}\}/g, isArabic ? `\n${ARABIC_LANGUAGE_GUIDANCE}\n` : '')
     .replace(/\{\{TRANSCRIPT_LINES\}\}/g, transcriptLines || '');
 }

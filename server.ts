@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -1029,13 +1030,42 @@ async function createServer() {
     }
   });
 
+  const httpServer = http.createServer(app);
+
   // Frontend serving (Vite dev middleware in dev, dist/ in prod)
   if (!isProduction) {
+    const disableHmr = process.env.DISABLE_HMR === 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: disableHmr ? false : { server: httpServer },
+        ws: disableHmr ? false : undefined,
+      },
       appType: 'spa',
     });
+
+    if (disableHmr || vite.config.server.hmr === false) {
+      app.use(async (req, res, next) => {
+        if (req.url && req.url.split('?')[0] === '/@vite/client') {
+          try {
+            const transformed = await vite.transformRequest('/@vite/client');
+            if (transformed?.code) {
+              const patchedCode = transformed.code.replace(
+                'transport.connect(createHMRHandler(handleMessage));',
+                '/* HMR disabled */'
+              );
+              res.status(200).type('application/javascript').send(patchedCode);
+              return;
+            }
+          } catch {
+            // Fall through to default vite middleware on unexpected transform error
+          }
+        }
+        next();
+      });
+    }
+
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
@@ -1045,7 +1075,7 @@ async function createServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`AutoCut Studio server running on http://0.0.0.0:${PORT}`);
   });
 }

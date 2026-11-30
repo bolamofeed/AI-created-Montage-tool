@@ -1,4 +1,5 @@
 import type { EditDecisionList, ProjectSettings } from '../types/edl';
+import { DEFAULT_SILENCE_SETTINGS } from '../utils/silenceEngine';
 import { groupWordsIntoSubtitles } from '../utils/subtitleGrouping';
 
 export interface SampleProjectPreset {
@@ -191,6 +192,7 @@ const enEdl: EditDecisionList = {
       start: 6.7,
       end: 10.3,
       reason: 'dead_air',
+      source: 'audio',
       note: 'Camera refocusing pause',
     },
     {
@@ -199,6 +201,7 @@ const enEdl: EditDecisionList = {
       start: 18.9,
       end: 22.5,
       reason: 'repeated_take',
+      source: 'ai',
       note: 'False start before question',
     },
     {
@@ -207,6 +210,7 @@ const enEdl: EditDecisionList = {
       start: 30.6,
       end: 35.9,
       reason: 'silence',
+      source: 'audio',
       note: 'Checking monitor notes',
     },
     {
@@ -215,6 +219,7 @@ const enEdl: EditDecisionList = {
       start: 43.1,
       end: 48.0,
       reason: 'dead_air',
+      source: 'audio',
       note: 'Trailing room tone',
     },
   ],
@@ -523,6 +528,7 @@ const arEdl: EditDecisionList = {
       start: 8.3,
       end: 11.5,
       reason: 'dead_air',
+      source: 'audio',
       note: 'فترة صمت لتبديل زاوية الكاميرا',
     },
     {
@@ -531,6 +537,7 @@ const arEdl: EditDecisionList = {
       start: 19.5,
       end: 24.1,
       reason: 'repeated_take',
+      source: 'ai',
       note: 'إعادة الجملة قبل السؤال',
     },
     {
@@ -539,6 +546,7 @@ const arEdl: EditDecisionList = {
       start: 33.1,
       end: 38.8,
       reason: 'silence',
+      source: 'audio',
       note: 'سكتة لمراجعة السكربت',
     },
     {
@@ -547,6 +555,7 @@ const arEdl: EditDecisionList = {
       start: 46.5,
       end: 52.0,
       reason: 'dead_air',
+      source: 'audio',
       note: 'صمت في نهاية التصوير',
     },
   ],
@@ -714,6 +723,7 @@ export const SAMPLE_PROJECTS: Record<'en' | 'ar', SampleProjectPreset> = {
         motionGraphics: true,
       },
       customInstructions: 'Keep punchlines crisp and highlight 4K workflow moments.',
+      silenceSettings: { ...DEFAULT_SILENCE_SETTINGS },
     },
     edl: enEdl,
   },
@@ -745,6 +755,7 @@ export const SAMPLE_PROJECTS: Record<'en' | 'ar', SampleProjectPreset> = {
         motionGraphics: true,
       },
       customInstructions: 'احفظ الأرقام كما هي، ولا تفصل حروف العطف والجر عن الكلمة التالية.',
+      silenceSettings: { ...DEFAULT_SILENCE_SETTINGS },
     },
     edl: arEdl,
   },
