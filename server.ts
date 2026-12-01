@@ -14,12 +14,19 @@ import {
 import {
   CHUNK_EDL_RESPONSE_SCHEMA,
   GEMINI_FILE_NAME_REGEX,
+  MAX_PROMPT_CHARS,
   MAX_UPLOAD_CHUNK_BYTES,
   MAX_VIDEO_SIZE_BYTES,
+  MEDIA_MIME_REGEX,
+  SAFE_MODEL_ID_REGEX,
+  VIDEO_MIME_REGEX,
   buildStructuredErrorPayload,
   extractSdkErrorPayload,
   getGeminiClient,
+  isSafeGeminiFileUri,
   mapDiscoveredModels,
+  mapNetworkErrorStatus,
+  normalizeHttpErrorStatus,
   validateProviderEnvVarName,
   validateSafeExternalBaseUrl,
 } from './server/geminiHelpers.ts';
@@ -39,6 +46,8 @@ interface UploadSession {
   createdAt: number;
 }
 
+const MAX_UPLOAD_SESSIONS = 200;
+const CONTROL_CHAR_REGEX = /[\x00-\x1F\x7F]/;
 const uploadSessions = new Map<string, UploadSession>();
 
 function pruneStaleUploadSessions() {
@@ -48,6 +57,19 @@ function pruneStaleUploadSessions() {
       uploadSessions.delete(id);
     }
   }
+}
+
+function sendStructuredApiError(
+  res: express.Response,
+  status: number,
+  rawBody: unknown,
+  requestedModel = '',
+  retryAfterHeader?: string | null
+) {
+  const safeStatus = normalizeHttpErrorStatus(status, 502);
+  res
+    .status(safeStatus)
+    .json(buildStructuredErrorPayload(safeStatus, rawBody, requestedModel, retryAfterHeader));
 }
 
 async function createServer() {
@@ -60,9 +82,9 @@ async function createServer() {
     async (req, res) => {
       const apiKey = process.env.GEMINI_API_KEY;
       if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-        res.status(401).json(
-          buildStructuredErrorPayload(401, { error: { message: 'GEMINI_API_KEY is not configured on the server.' } })
-        );
+        sendStructuredApiError(res, 401, {
+          error: { message: 'GEMINI_API_KEY is not configured on the server.' },
+        });
         return;
       }
 
@@ -71,9 +93,9 @@ async function createServer() {
       const uploadCommand = String(req.header('x-upload-command') || '').trim();
 
       if (!sessionId || !/^[a-f0-9]{24,64}$/.test(sessionId)) {
-        res.status(400).json(
-          buildStructuredErrorPayload(400, { error: { message: 'Missing or invalid x-upload-session-id.' } })
-        );
+        sendStructuredApiError(res, 400, {
+          error: { message: 'Missing or invalid x-upload-session-id.' },
+        });
         return;
       }
 
@@ -111,24 +133,34 @@ async function createServer() {
         return;
       }
 
-      const chunkBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
-      if (chunkBuffer.length === 0 || chunkBuffer.length > MAX_UPLOAD_CHUNK_BYTES) {
-        res.status(400).json(
-          buildStructuredErrorPayload(400, {
-            error: {
-              message: `Chunk size (${chunkBuffer.length} bytes) must be between 1 byte and ${MAX_UPLOAD_CHUNK_BYTES} bytes (8 MiB).`,
-            },
-          })
-        );
+      if (!Buffer.isBuffer(req.body)) {
+        sendStructuredApiError(res, 415, {
+          error: { message: 'Chunk request Content-Type must be application/octet-stream.' },
+        });
+        return;
+      }
+
+      const chunkBuffer = req.body;
+      if (chunkBuffer.length === 0) {
+        sendStructuredApiError(res, 400, {
+          error: { message: 'Chunk body must not be empty.' },
+        });
+        return;
+      }
+
+      if (chunkBuffer.length > MAX_UPLOAD_CHUNK_BYTES) {
+        sendStructuredApiError(res, 413, {
+          error: {
+            message: `Chunk size (${chunkBuffer.length} bytes) exceeds maximum ${MAX_UPLOAD_CHUNK_BYTES} bytes (8 MiB).`,
+          },
+        });
         return;
       }
 
       if (offset + chunkBuffer.length > session.totalSizeBytes) {
-        res.status(400).json(
-          buildStructuredErrorPayload(400, {
-            error: { message: 'Chunk exceeds declared upload totalSizeBytes.' },
-          })
-        );
+        sendStructuredApiError(res, 400, {
+          error: { message: 'Chunk exceeds declared upload totalSizeBytes.' },
+        });
         return;
       }
 
@@ -142,6 +174,8 @@ async function createServer() {
             'X-Goog-Upload-Command': uploadCommand,
           },
           body: new Uint8Array(chunkBuffer),
+          redirect: 'error',
+          signal: AbortSignal.timeout(90_000),
         });
 
         const text = await upstream.text();
@@ -153,16 +187,13 @@ async function createServer() {
         }
 
         if (!upstream.ok) {
-          res
-            .status(upstream.status)
-            .json(
-              buildStructuredErrorPayload(
-                upstream.status,
-                data,
-                '',
-                upstream.headers.get('retry-after')
-              )
-            );
+          sendStructuredApiError(
+            res,
+            upstream.status,
+            data,
+            '',
+            upstream.headers.get('retry-after')
+          );
           return;
         }
 
@@ -179,11 +210,15 @@ async function createServer() {
           file: (data as { file?: unknown } | null)?.file ?? data,
         });
       } catch (err) {
-        res.status(502).json(
-          buildStructuredErrorPayload(502, {
-            error: { message: err instanceof Error ? err.message : 'Failed to stream upload chunk.' },
-          })
-        );
+        const errStatus = mapNetworkErrorStatus(err);
+        sendStructuredApiError(res, errStatus, {
+          error: {
+            message:
+              errStatus === 504
+                ? 'Timed out while streaming upload chunk to Gemini.'
+                : 'Failed to stream upload chunk to Gemini.',
+          },
+        });
       }
     }
   );
@@ -221,9 +256,7 @@ async function createServer() {
       res.json({ hasGeminiKey: true, models });
     } catch (err) {
       const extracted = extractSdkErrorPayload(err);
-      res
-        .status(extracted.status)
-        .json(buildStructuredErrorPayload(extracted.status, extracted.body));
+      sendStructuredApiError(res, extracted.status, extracted.body);
     }
   };
 
@@ -236,6 +269,13 @@ async function createServer() {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+
+    if (rawVars.length > 25) {
+      sendStructuredApiError(res, 400, {
+        error: { message: 'Maximum 25 environment variables can be checked per request.' },
+      });
+      return;
+    }
 
     const configured: Record<string, boolean> = {};
     const errors: Record<string, string> = {};
@@ -263,36 +303,52 @@ async function createServer() {
       envVarName?: string;
     };
 
-    if (!baseUrl || !modelName || !envVarName) {
-      res.status(400).json(
-        buildStructuredErrorPayload(400, {
-          error: { message: 'baseUrl, modelName, and envVarName are required.' },
-        })
-      );
+    if (
+      typeof baseUrl !== 'string' ||
+      typeof modelName !== 'string' ||
+      typeof envVarName !== 'string' ||
+      !baseUrl.trim() ||
+      !modelName.trim() ||
+      !envVarName.trim()
+    ) {
+      sendStructuredApiError(res, 400, {
+        error: { message: 'baseUrl, modelName, and envVarName are required.' },
+      });
       return;
     }
 
+    const trimmedModelName = modelName.trim();
+    if (!SAFE_MODEL_ID_REGEX.test(trimmedModelName)) {
+      sendStructuredApiError(res, 400, {
+        error: { message: 'modelName contains invalid characters or exceeds length limits.' },
+      });
+      return;
+    }
+
+    const safeDisplayName =
+      typeof name === 'string' && !CONTROL_CHAR_REGEX.test(name) && name.trim().length <= 100
+        ? name.trim()
+        : trimmedModelName;
+
     const envCheck = validateProviderEnvVarName(envVarName);
     if (!envCheck.ok) {
-      res.status(400).json(buildStructuredErrorPayload(400, { error: { message: envCheck.error } }));
+      sendStructuredApiError(res, 400, { error: { message: envCheck.error } });
       return;
     }
 
     const urlCheck = await validateSafeExternalBaseUrl(baseUrl);
     if (!urlCheck.ok) {
-      res.status(400).json(buildStructuredErrorPayload(400, { error: { message: urlCheck.error } }));
+      sendStructuredApiError(res, 400, { error: { message: urlCheck.error } });
       return;
     }
 
     const apiKey = process.env[envVarName.trim()];
     if (!apiKey || !apiKey.trim()) {
-      res.status(401).json(
-        buildStructuredErrorPayload(401, {
-          error: {
-            message: `Environment variable "${envVarName.trim()}" is not set on the Express server.`,
-          },
-        })
-      );
+      sendStructuredApiError(res, 401, {
+        error: {
+          message: `Environment variable "${envVarName.trim()}" is not set on the Express server.`,
+        },
+      });
       return;
     }
 
@@ -307,7 +363,7 @@ async function createServer() {
           Authorization: `Bearer ${apiKey.trim()}`,
         },
         body: JSON.stringify({
-          model: modelName.trim(),
+          model: trimmedModelName,
           max_tokens: 80,
           temperature: 0.2,
           messages: [
@@ -315,6 +371,8 @@ async function createServer() {
             { role: 'user', content: userPrompt },
           ],
         }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(20_000),
       });
       const text = await resp.text();
       let parsed: unknown = null;
@@ -329,17 +387,13 @@ async function createServer() {
     try {
       const tiny = await callProvider('Reply with exactly: OK');
       if (!tiny.ok) {
-        res
-          .status(tiny.status)
-          .json(buildStructuredErrorPayload(tiny.status, tiny.parsed, modelName, tiny.retryAfter));
+        sendStructuredApiError(res, tiny.status, tiny.parsed, trimmedModelName, tiny.retryAfter);
         return;
       }
 
       const arabic = await callProvider('أهلاً! اكتب جملة قصيرة جداً بالعربية ترحب بالمشاهدين.');
       if (!arabic.ok) {
-        res
-          .status(arabic.status)
-          .json(buildStructuredErrorPayload(arabic.status, arabic.parsed, modelName, arabic.retryAfter));
+        sendStructuredApiError(res, arabic.status, arabic.parsed, trimmedModelName, arabic.retryAfter);
         return;
       }
 
@@ -350,124 +404,146 @@ async function createServer() {
 
       res.json({
         ok: true,
-        providerName: name || modelName,
+        providerName: safeDisplayName,
         latencyMs: Date.now() - started,
         tinyReply: getContent(tiny.parsed),
         arabicReply: getContent(arabic.parsed),
       });
     } catch (err) {
-      res.status(502).json(
-        buildStructuredErrorPayload(502, {
-          error: { message: err instanceof Error ? err.message : 'Failed to connect to provider.' },
-        })
-      );
+      const errStatus = mapNetworkErrorStatus(err);
+      sendStructuredApiError(res, errStatus, {
+        error: {
+          message:
+            errStatus === 504
+              ? 'Timed out waiting for custom provider response.'
+              : 'Failed to connect to custom provider.',
+        },
+      });
     }
   });
 
   // 4. Gemini Files API resumable upload init (returns opaque uploadSessionId)
   app.post('/api/upload/init', async (req, res) => {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-      res.status(401).json(
-        buildStructuredErrorPayload(401, { error: { message: 'GEMINI_API_KEY is not configured on the server.' } })
-      );
+    const { fileName, mimeType, sizeBytes } = (req.body || {}) as {
+      fileName?: unknown;
+      mimeType?: unknown;
+      sizeBytes?: unknown;
+    };
+
+    const trimmedName = typeof fileName === 'string' ? fileName.trim() : '';
+    const trimmedMime = typeof mimeType === 'string' ? mimeType.trim() : '';
+
+    if (
+      !trimmedName ||
+      trimmedName.length > 255 ||
+      CONTROL_CHAR_REGEX.test(trimmedName) ||
+      !VIDEO_MIME_REGEX.test(trimmedMime) ||
+      typeof sizeBytes !== 'number' ||
+      !Number.isFinite(sizeBytes) ||
+      sizeBytes <= 0
+    ) {
+      sendStructuredApiError(res, 400, {
+        error: {
+          message: 'Valid fileName (1-255 chars), video/* mimeType, and positive finite sizeBytes are required.',
+        },
+      });
       return;
     }
 
-    const { fileName, mimeType, sizeBytes } = (req.body || {}) as {
-      fileName?: string;
-      mimeType?: string;
-      sizeBytes?: number;
-    };
+    if (sizeBytes > MAX_VIDEO_SIZE_BYTES) {
+      sendStructuredApiError(res, 413, {
+        error: {
+          message: 'Video file size exceeds the 2.5 GiB upload limit.',
+        },
+      });
+      return;
+    }
 
-    if (
-      typeof fileName !== 'string' ||
-      !fileName.trim() ||
-      typeof mimeType !== 'string' ||
-      !mimeType.startsWith('video/') ||
-      !Number.isFinite(sizeBytes) ||
-      (sizeBytes ?? 0) <= 0 ||
-      (sizeBytes ?? 0) > MAX_VIDEO_SIZE_BYTES
-    ) {
-      res.status(400).json(
-        buildStructuredErrorPayload(400, {
-          error: {
-            message: 'fileName, video/* mimeType, and valid sizeBytes (<= 2.5 GiB) are required.',
-          },
-        })
-      );
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+      sendStructuredApiError(res, 401, {
+        error: { message: 'GEMINI_API_KEY is not configured on the server.' },
+      });
       return;
     }
 
     try {
       pruneStaleUploadSessions();
+      if (uploadSessions.size >= MAX_UPLOAD_SESSIONS) {
+        sendStructuredApiError(res, 429, {
+          error: {
+            message: 'Too many active upload sessions on the server. Please wait and retry.',
+          },
+        });
+        return;
+      }
+
       const initResp = await fetch('https://generativelanguage.googleapis.com/upload/v1beta/files', {
         method: 'POST',
         headers: {
           'x-goog-api-key': apiKey,
           'X-Goog-Upload-Protocol': 'resumable',
           'X-Goog-Upload-Command': 'start',
-          'X-Goog-Upload-Header-Content-Length': String(Math.floor(sizeBytes!)),
-          'X-Goog-Upload-Header-Content-Type': mimeType,
+          'X-Goog-Upload-Header-Content-Length': String(Math.floor(sizeBytes)),
+          'X-Goog-Upload-Header-Content-Type': trimmedMime,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ file: { display_name: fileName.trim() } }),
+        body: JSON.stringify({ file: { display_name: trimmedName } }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(20_000),
       });
 
       if (!initResp.ok) {
         const bodyText = await initResp.text();
-        res
-          .status(initResp.status)
-          .json(buildStructuredErrorPayload(initResp.status, bodyText, '', initResp.headers.get('retry-after')));
+        sendStructuredApiError(res, initResp.status, bodyText, '', initResp.headers.get('retry-after'));
         return;
       }
 
       const uploadUrl = initResp.headers.get('x-goog-upload-url');
       if (!uploadUrl || !uploadUrl.startsWith('https://generativelanguage.googleapis.com/upload/')) {
-        res.status(502).json(
-          buildStructuredErrorPayload(502, {
-            error: { message: 'Gemini upload init did not return a valid upload URL.' },
-          })
-        );
+        sendStructuredApiError(res, 502, {
+          error: { message: 'Gemini upload init did not return a valid upload URL.' },
+        });
         return;
       }
 
       const uploadSessionId = crypto.randomBytes(24).toString('hex');
       uploadSessions.set(uploadSessionId, {
         uploadUrl,
-        fileName: fileName.trim(),
-        mimeType,
-        totalSizeBytes: Math.floor(sizeBytes!),
+        fileName: trimmedName,
+        mimeType: trimmedMime,
+        totalSizeBytes: Math.floor(sizeBytes),
         receivedBytes: 0,
         createdAt: Date.now(),
       });
 
       res.json({ uploadSessionId });
     } catch (err) {
-      res.status(502).json(
-        buildStructuredErrorPayload(502, {
-          error: { message: err instanceof Error ? err.message : 'Failed to initialize resumable upload.' },
-        })
-      );
+      const errStatus = mapNetworkErrorStatus(err);
+      sendStructuredApiError(res, errStatus, {
+        error: {
+          message:
+            errStatus === 504
+              ? 'Timed out while initializing Gemini resumable upload.'
+              : 'Failed to initialize Gemini resumable upload.',
+        },
+      });
     }
   });
 
-  // 5. Gemini Files API status polling
+  // 5. Stateless Gemini Files API status polling
   app.get('/api/files/status', async (req, res) => {
-    const ai = getGeminiClient();
-    if (!ai) {
-      res.status(401).json(
-        buildStructuredErrorPayload(401, { error: { message: 'GEMINI_API_KEY is not configured.' } })
-      );
+    const rawName = req.query.name;
+    const name = typeof rawName === 'string' ? rawName.trim() : '';
+    if (!GEMINI_FILE_NAME_REGEX.test(name)) {
+      sendStructuredApiError(res, 400, {
+        error: { message: 'Invalid file resource name (must match /^files\\/[a-z0-9-]+$/).' },
+      });
       return;
     }
-    const name = String(req.query.name || '').trim();
-    if (!GEMINI_FILE_NAME_REGEX.test(name)) {
-      res.status(400).json(
-        buildStructuredErrorPayload(400, {
-          error: { message: 'Invalid file resource name (must match /^files\\/[a-z0-9-]+$/).' },
-        })
-      );
+    const ai = getGeminiClient();
+    if (!ai) {
+      sendStructuredApiError(res, 401, { error: { message: 'GEMINI_API_KEY is not configured.' } });
       return;
     }
     try {
@@ -480,29 +556,22 @@ async function createServer() {
       });
     } catch (err) {
       const extracted = extractSdkErrorPayload(err);
-      res
-        .status(extracted.status)
-        .json(buildStructuredErrorPayload(extracted.status, extracted.body));
+      sendStructuredApiError(res, extracted.status, extracted.body);
     }
   });
 
-  // 6. Stateless Gemini Files API deletion (reads name from JSON body)
-  app.delete('/api/files', async (req, res) => {
-    const ai = getGeminiClient();
-    if (!ai) {
-      res.status(401).json(
-        buildStructuredErrorPayload(401, { error: { message: 'GEMINI_API_KEY is not configured.' } })
-      );
+  // 6. Strictly stateless Gemini Files API deletion (never reads uploadSessions)
+  const handleDeleteGeminiFile = async (rawName: unknown, res: express.Response) => {
+    const name = typeof rawName === 'string' ? rawName.trim() : '';
+    if (!GEMINI_FILE_NAME_REGEX.test(name)) {
+      sendStructuredApiError(res, 400, {
+        error: { message: 'File "name" must match /^files\\/[a-z0-9-]+$/.' },
+      });
       return;
     }
-    const bodyName = (req.body as { name?: unknown } | undefined)?.name;
-    const name = typeof bodyName === 'string' ? bodyName.trim() : '';
-    if (!GEMINI_FILE_NAME_REGEX.test(name)) {
-      res.status(400).json(
-        buildStructuredErrorPayload(400, {
-          error: { message: 'Body "name" must match /^files\\/[a-z0-9-]+$/.' },
-        })
-      );
+    const ai = getGeminiClient();
+    if (!ai) {
+      sendStructuredApiError(res, 401, { error: { message: 'GEMINI_API_KEY is not configured.' } });
       return;
     }
     try {
@@ -514,28 +583,66 @@ async function createServer() {
         res.json({ deleted: true, name, alreadyExpired: true });
         return;
       }
-      res
-        .status(extracted.status)
-        .json(buildStructuredErrorPayload(extracted.status, extracted.body));
+      sendStructuredApiError(res, extracted.status, extracted.body);
     }
+  };
+
+  app.delete('/api/files', async (req, res) => {
+    const bodyName = (req.body as { name?: unknown } | undefined)?.name;
+    const rawName = bodyName !== undefined ? bodyName : req.query.name;
+    await handleDeleteGeminiFile(rawName, res);
+  });
+
+  app.delete('/api/files/*', async (req, res) => {
+    const rawParam = (req.params as Record<string, string | undefined>)[0] ?? '';
+    let decodedName: string;
+    try {
+      decodedName = decodeURIComponent(rawParam);
+    } catch {
+      sendStructuredApiError(res, 400, {
+        error: { message: 'Invalid URL-encoded file resource name.' },
+      });
+      return;
+    }
+    await handleDeleteGeminiFile(decodedName, res);
   });
 
   // 7. Free pre-flight countTokens endpoint (does not count against inference quota)
   app.post('/api/tokens/count', async (req, res) => {
     const { providerKind, model, fileUri, mimeType, chunkStart, chunkEnd, promptText } = (req.body || {}) as {
-      providerKind?: 'gemini' | 'openai_compatible';
-      model?: string;
-      fileUri?: string;
-      mimeType?: string;
-      chunkStart?: number;
-      chunkEnd?: number;
-      promptText?: string;
+      providerKind?: unknown;
+      model?: unknown;
+      fileUri?: unknown;
+      mimeType?: unknown;
+      chunkStart?: unknown;
+      chunkEnd?: unknown;
+      promptText?: unknown;
     };
 
-    if (!model || typeof promptText !== 'string') {
-      res.status(400).json(
-        buildStructuredErrorPayload(400, { error: { message: 'model and promptText are required.' } })
-      );
+    if (
+      providerKind !== undefined &&
+      providerKind !== 'gemini' &&
+      providerKind !== 'openai_compatible'
+    ) {
+      sendStructuredApiError(res, 400, { error: { message: 'Invalid providerKind.' } });
+      return;
+    }
+
+    const trimmedModel = typeof model === 'string' ? model.trim() : '';
+    if (!SAFE_MODEL_ID_REGEX.test(trimmedModel)) {
+      sendStructuredApiError(res, 400, { error: { message: 'Valid model identifier is required.' } });
+      return;
+    }
+
+    if (typeof promptText !== 'string' || promptText.length === 0) {
+      sendStructuredApiError(res, 400, { error: { message: 'promptText is required.' } });
+      return;
+    }
+
+    if (promptText.length > MAX_PROMPT_CHARS) {
+      sendStructuredApiError(res, 413, {
+        error: { message: `promptText exceeds maximum allowed length (${MAX_PROMPT_CHARS} characters).` },
+      });
       return;
     }
 
@@ -545,24 +652,49 @@ async function createServer() {
       return;
     }
 
+    const hasMedia = fileUri !== undefined || mimeType !== undefined;
+    if (hasMedia) {
+      if (!isSafeGeminiFileUri(fileUri) || typeof mimeType !== 'string' || !MEDIA_MIME_REGEX.test(mimeType.trim())) {
+        sendStructuredApiError(res, 400, {
+          error: { message: 'fileUri must be a valid Gemini Files API URI and mimeType must be video/* or audio/*.' },
+        });
+        return;
+      }
+    }
+
+    const hasChunkWindow = chunkStart !== undefined || chunkEnd !== undefined;
+    if (hasChunkWindow) {
+      if (
+        typeof chunkStart !== 'number' ||
+        typeof chunkEnd !== 'number' ||
+        !Number.isFinite(chunkStart) ||
+        !Number.isFinite(chunkEnd) ||
+        chunkStart < 0 ||
+        chunkEnd <= chunkStart
+      ) {
+        sendStructuredApiError(res, 400, {
+          error: { message: 'chunkStart and chunkEnd must be finite numbers with 0 <= chunkStart < chunkEnd.' },
+        });
+        return;
+      }
+    }
+
     const ai = getGeminiClient();
     if (!ai) {
-      res.status(401).json(
-        buildStructuredErrorPayload(401, { error: { message: 'GEMINI_API_KEY is not configured.' } })
-      );
+      sendStructuredApiError(res, 401, { error: { message: 'GEMINI_API_KEY is not configured.' } });
       return;
     }
 
     try {
       const parts: Array<Record<string, unknown>> = [];
-      if (fileUri && mimeType) {
+      if (hasMedia && typeof fileUri === 'string' && typeof mimeType === 'string') {
         const videoPart: Record<string, unknown> = {
-          fileData: { fileUri, mimeType },
+          fileData: { fileUri: fileUri.trim(), mimeType: mimeType.trim() },
         };
-        if (Number.isFinite(chunkStart) && Number.isFinite(chunkEnd)) {
+        if (hasChunkWindow && typeof chunkStart === 'number' && typeof chunkEnd === 'number') {
           videoPart.videoMetadata = {
-            startOffset: `${Math.max(0, Math.floor(chunkStart!))}s`,
-            endOffset: `${Math.max(1, Math.ceil(chunkEnd!))}s`,
+            startOffset: `${Math.max(0, Math.floor(chunkStart))}s`,
+            endOffset: `${Math.max(1, Math.ceil(chunkEnd))}s`,
           };
         }
         parts.push(videoPart);
@@ -570,15 +702,13 @@ async function createServer() {
       parts.push({ text: promptText });
 
       const counted = await ai.models.countTokens({
-        model,
+        model: trimmedModel,
         contents: { parts },
       });
       res.json({ totalTokens: counted.totalTokens ?? 0, estimated: false });
     } catch (err) {
       const extracted = extractSdkErrorPayload(err);
-      res
-        .status(extracted.status)
-        .json(buildStructuredErrorPayload(extracted.status, extracted.body, model));
+      sendStructuredApiError(res, extracted.status, extracted.body, trimmedModel);
     }
   });
 
@@ -598,31 +728,72 @@ async function createServer() {
       videoDuration,
       promptText,
     } = (req.body || {}) as {
-      providerKind?: 'gemini' | 'openai_compatible';
-      baseUrl?: string;
-      envVarName?: string;
-      model?: string;
-      analysisMode?: 'video' | 'transcript_only';
-      fileUri?: string;
-      mimeType?: string;
-      chunkIndex?: number;
-      chunkStart?: number;
-      chunkEnd?: number;
-      videoDuration?: number;
-      promptText?: string;
+      providerKind?: unknown;
+      baseUrl?: unknown;
+      envVarName?: unknown;
+      model?: unknown;
+      analysisMode?: unknown;
+      fileUri?: unknown;
+      mimeType?: unknown;
+      chunkIndex?: unknown;
+      chunkStart?: unknown;
+      chunkEnd?: unknown;
+      videoDuration?: unknown;
+      promptText?: unknown;
     };
 
     if (
-      !model ||
-      !Number.isFinite(chunkIndex) ||
-      !Number.isFinite(chunkStart) ||
-      !Number.isFinite(chunkEnd) ||
-      !Number.isFinite(videoDuration) ||
-      typeof promptText !== 'string'
+      providerKind !== undefined &&
+      providerKind !== 'gemini' &&
+      providerKind !== 'openai_compatible'
     ) {
-      res.status(400).json(
-        buildStructuredErrorPayload(400, { error: { message: 'Missing required chunk analysis fields.' } })
-      );
+      sendStructuredApiError(res, 400, { error: { message: 'Invalid providerKind.' } });
+      return;
+    }
+
+    if (
+      analysisMode !== undefined &&
+      analysisMode !== 'video' &&
+      analysisMode !== 'transcript_only'
+    ) {
+      sendStructuredApiError(res, 400, { error: { message: 'Invalid analysisMode.' } });
+      return;
+    }
+
+    const trimmedModel = typeof model === 'string' ? model.trim() : '';
+    if (!SAFE_MODEL_ID_REGEX.test(trimmedModel)) {
+      sendStructuredApiError(res, 400, { error: { message: 'Valid model identifier is required.' } });
+      return;
+    }
+
+    if (
+      typeof chunkIndex !== 'number' ||
+      !Number.isInteger(chunkIndex) ||
+      chunkIndex < 0 ||
+      typeof videoDuration !== 'number' ||
+      !Number.isFinite(videoDuration) ||
+      videoDuration <= 0 ||
+      videoDuration > 86_400 ||
+      typeof chunkStart !== 'number' ||
+      !Number.isFinite(chunkStart) ||
+      chunkStart < 0 ||
+      typeof chunkEnd !== 'number' ||
+      !Number.isFinite(chunkEnd) ||
+      chunkEnd <= chunkStart ||
+      chunkEnd > videoDuration + 5 ||
+      typeof promptText !== 'string' ||
+      promptText.trim().length === 0
+    ) {
+      sendStructuredApiError(res, 400, {
+        error: { message: 'Missing or invalid chunk analysis parameters.' },
+      });
+      return;
+    }
+
+    if (promptText.length > MAX_PROMPT_CHARS) {
+      sendStructuredApiError(res, 413, {
+        error: { message: `promptText exceeds maximum allowed length (${MAX_PROMPT_CHARS} characters).` },
+      });
       return;
     }
 
@@ -631,47 +802,41 @@ async function createServer() {
     const validateRawChunk = (rawText: string) => {
       const repaired = repairAndParseJson(rawText);
       return validateAndNormalizeChunkEdl(repaired, {
-        chunkIndex: chunkIndex!,
-        chunkStart: chunkStart!,
-        chunkEnd: chunkEnd!,
-        videoDuration: videoDuration!,
+        chunkIndex,
+        chunkStart,
+        chunkEnd,
+        videoDuration,
         isTranscriptOnly,
-        producedByModel: model,
+        producedByModel: trimmedModel,
       });
     };
 
     if (providerKind === 'openai_compatible') {
       if (!isTranscriptOnly) {
-        res.status(400).json(
-          buildStructuredErrorPayload(400, {
-            error: { message: 'OpenAI-compatible providers can only be used in textAnalysis mode.' },
-          })
-        );
+        sendStructuredApiError(res, 400, {
+          error: { message: 'OpenAI-compatible providers can only be used in textAnalysis mode.' },
+        });
         return;
       }
-      if (!baseUrl || !envVarName) {
-        res.status(400).json(
-          buildStructuredErrorPayload(400, { error: { message: 'baseUrl and envVarName are required.' } })
-        );
+      if (typeof baseUrl !== 'string' || typeof envVarName !== 'string' || !baseUrl.trim() || !envVarName.trim()) {
+        sendStructuredApiError(res, 400, { error: { message: 'baseUrl and envVarName are required.' } });
         return;
       }
       const envCheck = validateProviderEnvVarName(envVarName);
       if (!envCheck.ok) {
-        res.status(400).json(buildStructuredErrorPayload(400, { error: { message: envCheck.error } }));
+        sendStructuredApiError(res, 400, { error: { message: envCheck.error } });
         return;
       }
       const urlCheck = await validateSafeExternalBaseUrl(baseUrl);
       if (!urlCheck.ok) {
-        res.status(400).json(buildStructuredErrorPayload(400, { error: { message: urlCheck.error } }));
+        sendStructuredApiError(res, 400, { error: { message: urlCheck.error } });
         return;
       }
       const apiKey = process.env[envVarName.trim()];
       if (!apiKey || !apiKey.trim()) {
-        res.status(401).json(
-          buildStructuredErrorPayload(401, {
-            error: { message: `Missing server env var "${envVarName.trim()}" for custom provider.` },
-          })
-        );
+        sendStructuredApiError(res, 401, {
+          error: { message: `Missing server env var "${envVarName.trim()}" for custom provider.` },
+        });
         return;
       }
 
@@ -684,7 +849,7 @@ async function createServer() {
             Authorization: `Bearer ${apiKey.trim()}`,
           },
           body: JSON.stringify({
-            model,
+            model: trimmedModel,
             temperature: 0.2,
             response_format: { type: 'json_object' },
             messages: [
@@ -692,6 +857,8 @@ async function createServer() {
               { role: 'user', content: userContent },
             ],
           }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(120_000),
         });
         const retryAfter = upstream.headers.get('retry-after');
         const rawBodyText = await upstream.text();
@@ -708,9 +875,7 @@ async function createServer() {
         const first = await callOpenAICompat(promptText);
         if (!first.ok) {
           if (first.retryAfter) res.setHeader('Retry-After', first.retryAfter);
-          res
-            .status(first.status)
-            .json(buildStructuredErrorPayload(first.status, first.parsedUpstream, model, first.retryAfter));
+          sendStructuredApiError(res, first.status, first.parsedUpstream, trimmedModel, first.retryAfter);
           return;
         }
 
@@ -735,9 +900,13 @@ async function createServer() {
               `Fix this JSON to match the schema, return only JSON:\nError: ${schemaErr.message}\n\n${rawContent}`
             );
             if (!repairResp.ok) {
-              res
-                .status(repairResp.status)
-                .json(buildStructuredErrorPayload(repairResp.status, repairResp.parsedUpstream, model, repairResp.retryAfter));
+              sendStructuredApiError(
+                res,
+                repairResp.status,
+                repairResp.parsedUpstream,
+                trimmedModel,
+                repairResp.retryAfter
+              );
               return;
             }
             const repairedContent =
@@ -754,51 +923,63 @@ async function createServer() {
         if (err instanceof EdlSchemaError) {
           res.status(422).json({
             code: 'SCHEMA_VALIDATION_ERROR',
-            ...buildStructuredErrorPayload(422, { error: { message: err.message } }, model),
+            ...buildStructuredErrorPayload(422, { error: { message: err.message } }, trimmedModel),
           });
           return;
         }
-        res.status(502).json(
-          buildStructuredErrorPayload(502, {
-            error: { message: err instanceof Error ? err.message : 'Custom provider request failed.' },
-          })
-        );
+        const errStatus = mapNetworkErrorStatus(err);
+        sendStructuredApiError(res, errStatus, {
+          error: {
+            message:
+              errStatus === 504
+                ? 'Custom provider timed out during chunk analysis.'
+                : 'Custom provider request failed.',
+          },
+        });
         return;
       }
     }
 
-    // Gemini provider
+    // Gemini provider: validate video attachment before checking API key
+    if (!isTranscriptOnly) {
+      if (
+        !isSafeGeminiFileUri(fileUri) ||
+        typeof mimeType !== 'string' ||
+        !MEDIA_MIME_REGEX.test(mimeType.trim())
+      ) {
+        sendStructuredApiError(res, 400, {
+          error: {
+            message:
+              'Valid Gemini fileUri and video/* or audio/* mimeType are required in video analysis mode.',
+          },
+        });
+        return;
+      }
+    }
+
     const ai = getGeminiClient();
     if (!ai) {
-      res.status(401).json(
-        buildStructuredErrorPayload(401, { error: { message: 'GEMINI_API_KEY is not configured on the server.' } })
-      );
+      sendStructuredApiError(res, 401, {
+        error: { message: 'GEMINI_API_KEY is not configured on the server.' },
+      });
       return;
     }
 
     try {
       const parts: Array<Record<string, unknown>> = [];
-      if (!isTranscriptOnly) {
-        if (!fileUri || !mimeType) {
-          res.status(400).json(
-            buildStructuredErrorPayload(400, {
-              error: { message: 'fileUri and mimeType are required in video analysis mode.' },
-            })
-          );
-          return;
-        }
+      if (!isTranscriptOnly && typeof fileUri === 'string' && typeof mimeType === 'string') {
         parts.push({
-          fileData: { fileUri, mimeType },
+          fileData: { fileUri: fileUri.trim(), mimeType: mimeType.trim() },
           videoMetadata: {
-            startOffset: `${Math.max(0, Math.floor(chunkStart!))}s`,
-            endOffset: `${Math.max(1, Math.ceil(chunkEnd!))}s`,
+            startOffset: `${Math.max(0, Math.floor(chunkStart))}s`,
+            endOffset: `${Math.max(1, Math.ceil(chunkEnd))}s`,
           },
         });
       }
       parts.push({ text: promptText });
 
       const response = await ai.models.generateContent({
-        model,
+        model: trimmedModel,
         contents: { parts },
         config: {
           mediaResolution: isTranscriptOnly ? undefined : MediaResolution.MEDIA_RESOLUTION_LOW,
@@ -821,7 +1002,7 @@ async function createServer() {
         if (schemaErr instanceof EdlSchemaError) {
           // 1x AI JSON repair retry
           const repairResp = await ai.models.generateContent({
-            model,
+            model: trimmedModel,
             contents: `Fix this JSON to match the schema, return only JSON. Validation error: ${schemaErr.message}\n\n${rawText}`,
             config: {
               responseMimeType: 'application/json',
@@ -843,56 +1024,72 @@ async function createServer() {
       if (err instanceof EdlSchemaError) {
         res.status(422).json({
           code: 'SCHEMA_VALIDATION_ERROR',
-          ...buildStructuredErrorPayload(422, { error: { message: err.message } }, model),
+          ...buildStructuredErrorPayload(422, { error: { message: err.message } }, trimmedModel),
         });
         return;
       }
       const extracted = extractSdkErrorPayload(err);
-      res
-        .status(extracted.status)
-        .json(buildStructuredErrorPayload(extracted.status, extracted.body, model));
+      sendStructuredApiError(res, extracted.status, extracted.body, trimmedModel);
     }
   });
 
   // 9. Chat Refine & Section Re-Analysis (patches only, 1x AI JSON repair retry)
   app.post('/api/edl/refine', async (req, res) => {
     const { providerKind, baseUrl, envVarName, model, promptText } = (req.body || {}) as {
-      providerKind?: 'gemini' | 'openai_compatible';
-      baseUrl?: string;
-      envVarName?: string;
-      model?: string;
-      promptText?: string;
+      providerKind?: unknown;
+      baseUrl?: unknown;
+      envVarName?: unknown;
+      model?: unknown;
+      promptText?: unknown;
     };
 
-    if (!model || !promptText) {
-      res.status(400).json(
-        buildStructuredErrorPayload(400, { error: { message: 'model and promptText are required.' } })
-      );
+    if (
+      providerKind !== undefined &&
+      providerKind !== 'gemini' &&
+      providerKind !== 'openai_compatible'
+    ) {
+      sendStructuredApiError(res, 400, { error: { message: 'Invalid providerKind.' } });
+      return;
+    }
+
+    const trimmedModel = typeof model === 'string' ? model.trim() : '';
+    if (!SAFE_MODEL_ID_REGEX.test(trimmedModel)) {
+      sendStructuredApiError(res, 400, { error: { message: 'Valid model identifier is required.' } });
+      return;
+    }
+
+    if (typeof promptText !== 'string' || promptText.trim().length === 0) {
+      sendStructuredApiError(res, 400, { error: { message: 'promptText is required.' } });
+      return;
+    }
+
+    if (promptText.length > MAX_PROMPT_CHARS) {
+      sendStructuredApiError(res, 413, {
+        error: { message: `promptText exceeds maximum allowed length (${MAX_PROMPT_CHARS} characters).` },
+      });
       return;
     }
 
     if (providerKind === 'openai_compatible') {
-      if (!baseUrl || !envVarName) {
-        res.status(400).json(
-          buildStructuredErrorPayload(400, { error: { message: 'baseUrl and envVarName are required.' } })
-        );
+      if (typeof baseUrl !== 'string' || typeof envVarName !== 'string' || !baseUrl.trim() || !envVarName.trim()) {
+        sendStructuredApiError(res, 400, { error: { message: 'baseUrl and envVarName are required.' } });
         return;
       }
       const envCheck = validateProviderEnvVarName(envVarName);
       if (!envCheck.ok) {
-        res.status(400).json(buildStructuredErrorPayload(400, { error: { message: envCheck.error } }));
+        sendStructuredApiError(res, 400, { error: { message: envCheck.error } });
         return;
       }
       const urlCheck = await validateSafeExternalBaseUrl(baseUrl);
       if (!urlCheck.ok) {
-        res.status(400).json(buildStructuredErrorPayload(400, { error: { message: urlCheck.error } }));
+        sendStructuredApiError(res, 400, { error: { message: urlCheck.error } });
         return;
       }
       const apiKey = process.env[envVarName.trim()];
       if (!apiKey || !apiKey.trim()) {
-        res.status(401).json(
-          buildStructuredErrorPayload(401, { error: { message: `Missing server env var "${envVarName.trim()}".` } })
-        );
+        sendStructuredApiError(res, 401, {
+          error: { message: `Missing server env var "${envVarName.trim()}".` },
+        });
         return;
       }
 
@@ -904,7 +1101,7 @@ async function createServer() {
             Authorization: `Bearer ${apiKey.trim()}`,
           },
           body: JSON.stringify({
-            model,
+            model: trimmedModel,
             temperature: 0.2,
             messages: [
               {
@@ -915,6 +1112,8 @@ async function createServer() {
               { role: 'user', content: userPrompt },
             ],
           }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(90_000),
         });
         const retryAfter = resp.headers.get('retry-after');
         const txt = await resp.text();
@@ -931,9 +1130,7 @@ async function createServer() {
         const first = await callRefine(promptText);
         if (!first.ok) {
           if (first.retryAfter) res.setHeader('Retry-After', first.retryAfter);
-          res
-            .status(first.status)
-            .json(buildStructuredErrorPayload(first.status, first.data, model, first.retryAfter));
+          sendStructuredApiError(res, first.status, first.data, trimmedModel, first.retryAfter);
           return;
         }
         const content =
@@ -949,9 +1146,7 @@ async function createServer() {
               `Fix this JSON to match the schema, return only JSON:\nError: ${schemaErr.message}\n\n${content}`
             );
             if (!repair.ok) {
-              res
-                .status(repair.status)
-                .json(buildStructuredErrorPayload(repair.status, repair.data, model, repair.retryAfter));
+              sendStructuredApiError(res, repair.status, repair.data, trimmedModel, repair.retryAfter);
               return;
             }
             const repairedContent =
@@ -967,30 +1162,31 @@ async function createServer() {
         if (err instanceof EdlSchemaError) {
           res.status(422).json({
             code: 'SCHEMA_VALIDATION_ERROR',
-            ...buildStructuredErrorPayload(422, { error: { message: err.message } }, model),
+            ...buildStructuredErrorPayload(422, { error: { message: err.message } }, trimmedModel),
           });
           return;
         }
-        res.status(502).json(
-          buildStructuredErrorPayload(502, {
-            error: { message: err instanceof Error ? err.message : 'Refine failed.' },
-          })
-        );
+        const errStatus = mapNetworkErrorStatus(err);
+        sendStructuredApiError(res, errStatus, {
+          error: {
+            message: errStatus === 504 ? 'Refine request timed out.' : 'Refine request failed.',
+          },
+        });
         return;
       }
     }
 
     const ai = getGeminiClient();
     if (!ai) {
-      res.status(401).json(
-        buildStructuredErrorPayload(401, { error: { message: 'GEMINI_API_KEY is not configured on the server.' } })
-      );
+      sendStructuredApiError(res, 401, {
+        error: { message: 'GEMINI_API_KEY is not configured on the server.' },
+      });
       return;
     }
 
     try {
       const response = await ai.models.generateContent({
-        model,
+        model: trimmedModel,
         contents: promptText,
         config: {
           responseMimeType: 'application/json',
@@ -1003,7 +1199,7 @@ async function createServer() {
       } catch (schemaErr) {
         if (schemaErr instanceof EdlSchemaError) {
           const repairResp = await ai.models.generateContent({
-            model,
+            model: trimmedModel,
             contents: `Fix this JSON to match the schema, return only JSON. Error: ${schemaErr.message}\n\n${rawText}`,
             config: {
               responseMimeType: 'application/json',
@@ -1019,18 +1215,60 @@ async function createServer() {
       if (err instanceof EdlSchemaError) {
         res.status(422).json({
           code: 'SCHEMA_VALIDATION_ERROR',
-          ...buildStructuredErrorPayload(422, { error: { message: err.message } }, model),
+          ...buildStructuredErrorPayload(422, { error: { message: err.message } }, trimmedModel),
         });
         return;
       }
       const extracted = extractSdkErrorPayload(err);
-      res
-        .status(extracted.status)
-        .json(buildStructuredErrorPayload(extracted.status, extracted.body, model));
+      sendStructuredApiError(res, extracted.status, extracted.body, trimmedModel);
     }
   });
 
+  // Catch-all 404 JSON response for unmatched /api/* endpoints (prevents HTML SPA fallback)
+  app.all('/api/*', (req, res) => {
+    sendStructuredApiError(res, 404, {
+      error: { message: `Unknown API endpoint: ${req.method} ${req.path}` },
+    });
+  });
+
+  // Structured JSON error handler for malformed JSON / oversized payloads on /api/*
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) {
+        const errObj = (err && typeof err === 'object' ? err : {}) as {
+          status?: unknown;
+          type?: unknown;
+          message?: unknown;
+        };
+        let status = normalizeHttpErrorStatus(errObj.status, 400);
+        if (errObj.type === 'entity.too.large') status = 413;
+        const message =
+          errObj.type === 'entity.too.large'
+            ? 'Request payload exceeds maximum allowed size.'
+            : errObj.type === 'entity.parse.failed'
+              ? 'Malformed JSON in request body.'
+              : typeof errObj.message === 'string' && status < 500
+                ? errObj.message
+                : 'Invalid API request.';
+        sendStructuredApiError(res, status, { error: { message } });
+        return;
+      }
+      next(err);
+    }
+  );
+
   const httpServer = http.createServer(app);
+  httpServer.on('clientError', (err, socket) => {
+    if ((err as NodeJS.ErrnoException)?.code === 'ECONNRESET' || !socket.writable) {
+      return;
+    }
+    socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+  });
 
   // Frontend serving (Vite dev middleware in dev, dist/ in prod)
   if (!isProduction) {
@@ -1039,32 +1277,34 @@ async function createServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: disableHmr ? false : { server: httpServer },
-        ws: disableHmr ? false : undefined,
+        hmr: !disableHmr,
+        ws: disableHmr ? false : { server: httpServer },
       },
       appType: 'spa',
     });
 
-    if (disableHmr || vite.config.server.hmr === false) {
-      app.use(async (req, res, next) => {
-        if (req.url && req.url.split('?')[0] === '/@vite/client') {
-          try {
-            const transformed = await vite.transformRequest('/@vite/client');
-            if (transformed?.code) {
-              const patchedCode = transformed.code.replace(
-                'transport.connect(createHMRHandler(handleMessage));',
-                '/* HMR disabled */'
-              );
-              res.status(200).type('application/javascript').send(patchedCode);
-              return;
-            }
-          } catch {
-            // Fall through to default vite middleware on unexpected transform error
+    app.use(async (req, res, next) => {
+      if (req.url && req.url.split('?')[0] === '/@vite/client') {
+        try {
+          const transformed = await vite.transformRequest('/@vite/client');
+          if (transformed?.code) {
+            const hmrIsDisabled = disableHmr || vite.config.server.hmr === false;
+            const patchedCode = transformed.code.replace(
+              'transport.connect(createHMRHandler(handleMessage));',
+              hmrIsDisabled
+                ? '/* HMR disabled */'
+                : 'Promise.resolve(transport.connect(createHMRHandler(handleMessage))).catch(() => {});'
+            );
+            res.setHeader('Cache-Control', 'no-store');
+            res.status(200).type('application/javascript').send(patchedCode);
+            return;
           }
+        } catch {
+          // Fall through to default vite middleware on unexpected transform error
         }
-        next();
-      });
-    }
+      }
+      next();
+    });
 
     app.use(vite.middlewares);
   } else {
@@ -1074,6 +1314,10 @@ async function createServer() {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
+
+  httpServer.on('error', (err) => {
+    console.error('AutoCut Studio HTTP server error:', err);
+  });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`AutoCut Studio server running on http://0.0.0.0:${PORT}`);

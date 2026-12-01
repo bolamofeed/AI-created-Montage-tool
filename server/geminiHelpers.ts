@@ -21,8 +21,26 @@ export function getGeminiClient(): GoogleGenAI | null {
 
 export const GEMINI_FILE_NAME_REGEX = /^files\/[a-z0-9-]+$/;
 export const SAFE_ENV_VAR_REGEX = /^[A-Z][A-Z0-9_]{2,63}$/;
+export const SAFE_MODEL_ID_REGEX = /^[a-zA-Z0-9._:/-]{1,128}$/;
+export const VIDEO_MIME_REGEX = /^video\/[a-z0-9.+-]+$/i;
+export const MEDIA_MIME_REGEX = /^(video|audio)\/[a-z0-9.+-]+$/i;
+export const MAX_PROMPT_CHARS = 300_000;
 export const MAX_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB
 export const MAX_VIDEO_SIZE_BYTES = 2.5 * 1024 * 1024 * 1024; // 2.5 GiB
+
+export function isSafeGeminiFileUri(rawUri: unknown): rawUri is string {
+  if (typeof rawUri !== 'string' || rawUri.length > 512) return false;
+  try {
+    const parsed = new URL(rawUri.trim());
+    return (
+      parsed.protocol === 'https:' &&
+      parsed.hostname === 'generativelanguage.googleapis.com' &&
+      parsed.pathname.startsWith('/v1')
+    );
+  } catch {
+    return false;
+  }
+}
 
 const BLOCKED_ENV_VARS = new Set([
   'GEMINI_API_KEY',
@@ -377,21 +395,52 @@ export const CHUNK_EDL_RESPONSE_SCHEMA = {
   required: ['transcript', 'scenes', 'cuts', 'highlights', 'vfx', 'sfx', 'motionGraphics', 'chunkSummary'],
 };
 
+export function normalizeHttpErrorStatus(rawStatus: unknown, fallback = 502): number {
+  if (typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599) {
+    return rawStatus;
+  }
+  return fallback;
+}
+
+export function mapNetworkErrorStatus(err: unknown): number {
+  if (!err || typeof err !== 'object') return 502;
+  const obj = err as { name?: unknown; code?: unknown; cause?: { code?: unknown } };
+  const name = typeof obj.name === 'string' ? obj.name : '';
+  const code =
+    typeof obj.code === 'string'
+      ? obj.code
+      : typeof obj.cause?.code === 'string'
+        ? obj.cause.code
+        : '';
+
+  if (
+    name === 'TimeoutError' ||
+    name === 'AbortError' ||
+    code === 'ETIMEDOUT' ||
+    code === 'UND_ERR_HEADERS_TIMEOUT' ||
+    code === 'UND_ERR_BODY_TIMEOUT'
+  ) {
+    return 504;
+  }
+  return 502;
+}
+
 export function extractSdkErrorPayload(err: unknown): {
   status: number;
   body: unknown;
   message: string;
 } {
   if (!err || typeof err !== 'object') {
-    return { status: 500, body: { error: { message: String(err) } }, message: String(err) };
+    return { status: 502, body: { error: { message: String(err) } }, message: String(err) };
   }
   const obj = err as Record<string, unknown>;
-  const status =
+  const rawStatus =
     typeof obj.status === 'number'
       ? obj.status
       : typeof obj.statusCode === 'number'
         ? obj.statusCode
-        : 500;
+        : undefined;
+  const status = rawStatus !== undefined ? normalizeHttpErrorStatus(rawStatus, 502) : mapNetworkErrorStatus(err);
   const message = typeof obj.message === 'string' ? obj.message : 'Upstream API error';
   let parsedBody: unknown = obj.error ?? obj.details ?? null;
   if (!parsedBody && typeof message === 'string') {
@@ -411,9 +460,40 @@ export function extractSdkErrorPayload(err: unknown): {
   };
 }
 
+const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+
+const FRIENDLY_STATUS_FALLBACKS: Record<number, string> = {
+  400: 'Invalid request parameters.',
+  401: 'Authentication required or API key invalid.',
+  403: 'Access denied by upstream service.',
+  404: 'Requested resource was not found.',
+  409: 'Request state conflict.',
+  413: 'Request payload exceeds maximum allowed size.',
+  415: 'Unsupported media type.',
+  422: 'Model output could not be validated against the schema.',
+  429: 'Rate limit or quota reached. Please wait before retrying.',
+  502: 'Upstream service returned an invalid or unreachable response.',
+  503: 'Upstream service is temporarily overloaded. Please try again shortly.',
+  504: 'Upstream service request timed out.',
+};
+
+function sanitizeUserErrorMessage(raw: string | undefined, status: number): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) {
+    return FRIENDLY_STATUS_FALLBACKS[status] || `Request failed with status ${status}.`;
+  }
+  if (/^\s*</.test(trimmed) && /<html|<!doctype/i.test(trimmed)) {
+    return FRIENDLY_STATUS_FALLBACKS[status] || `Upstream service returned an error (${status}).`;
+  }
+  if (trimmed.length > 800) {
+    return `${trimmed.slice(0, 800)}...`;
+  }
+  return trimmed;
+}
+
 /**
  * Formats upstream errors consistently across all Express endpoints,
- * preserving status, quotaId, retryDelay, errorModel, and raw details.
+ * preserving status, quotaId, retryDelay (for retryable codes only), errorModel, and raw details.
  */
 export function buildStructuredErrorPayload(
   status: number,
@@ -421,12 +501,16 @@ export function buildStructuredErrorPayload(
   requestedModel = '',
   retryAfterHeader?: string | null
 ) {
-  const parsed = parseApiErrorDetails(status, rawBody, requestedModel, retryAfterHeader, Date.now());
-  const retryDelay = parsed.cooldownMs
-    ? `${Math.round(parsed.cooldownMs / 1000)}s`
-    : parsed.exhaustedUntilMs
-      ? `${Math.max(1, Math.round((parsed.exhaustedUntilMs - Date.now()) / 1000))}s`
-      : undefined;
+  const safeStatus = normalizeHttpErrorStatus(status, 502);
+  const parsed = parseApiErrorDetails(safeStatus, rawBody, requestedModel, retryAfterHeader, Date.now());
+  const isRetryable = RETRYABLE_HTTP_STATUSES.has(safeStatus);
+  const retryDelay = !isRetryable
+    ? undefined
+    : parsed.cooldownMs
+      ? `${Math.round(parsed.cooldownMs / 1000)}s`
+      : parsed.exhaustedUntilMs
+        ? `${Math.max(1, Math.round((parsed.exhaustedUntilMs - Date.now()) / 1000))}s`
+        : undefined;
 
   const rawRoot = rawBody && typeof rawBody === 'object' ? (rawBody as Record<string, unknown>) : null;
   const rawErr =
@@ -434,10 +518,12 @@ export function buildStructuredErrorPayload(
       ? (rawRoot.error as Record<string, unknown>)
       : rawRoot;
 
+  const cleanMessage = sanitizeUserErrorMessage(parsed.message, safeStatus);
+
   return {
     error: {
-      status,
-      message: parsed.message,
+      status: safeStatus,
+      message: cleanMessage,
       quotaId: parsed.quotaId,
       retryDelay,
       errorModel: parsed.errorModel,
